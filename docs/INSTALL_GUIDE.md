@@ -85,36 +85,74 @@ python tools/Extract-SocratesFirmware.py --out ./socrates_fw_extracted
 
 ---
 
-## 五、分区与部署 Windows 11 ARM64 镜像
+## 五、分区与部署 Windows 11 ARM64 系统（含离线预装驱动）
 
 ### 1. 划分 Windows 分区
-在 Recovery / Android（`parted`）下从 `userdata` 末尾缩容分出两个分区（4Kn 扇区对齐）：
+在 Recovery（TWRP / OrangeFox）或 Android Root 下使用 `parted` 从 `userdata` 末尾缩容分出两个 **4Kn 对齐**分区：
 - **`winesp`**（FAT32，512 MB，EFI 系统分区）
 - **`win11`**（NTFS，推荐 100–150 GB，Windows 系统盘）
 
-> 提示：若使用电脑端通过 USB 大容量存储（MSC）挂载 UFS 分区，在 Windows 磁盘管理或 `diskpart` 中为 `winesp` 分配盘符 `Y:`、为 `win11` 分配盘符 `W:`。
+---
 
-### 2. 释放 Windows 11 ARM64 系统镜像
+### 方式一（推荐快速安装）：电脑端 4Kn VHDX 离线预装驱动 + 安卓/Recovery 内 ADB 流式直写
+
+> **核心优势**：无需折腾手机端 USB 大容量存储（MSC）模式，直接在 **Android（Root）或 Recovery** 下经 USB ADB 完成系统释放与离线驱动注入；电脑端采用 `gzip -1` 实时压缩流式直写，22 GiB 4Kn NTFS 分区实际仅传输约 6–7 GiB，且**首次开机即自带全套驱动与固件**。
+
+#### 步骤 1：在电脑端创建原生 4Kn VHDX 并释放镜像 + 离线注入驱动
+1. 使用 `virtdisk.dll`（`SectorSizeInBytes = 4096`, `PhysicalSectorSizeInBytes = 4096`）创建原生 4Kn 虚拟盘（如 `24 GiB` 动态 VHDX，确保与手机 UFS 的 4Kn 扇区完全一致），初始化 GPT 并格式化为 4Kn NTFS，挂载为 `W:`；同时创建一个临时 FAT32 VHD 挂载为 `Y:` 用于生成 EFI 引导文件。
+2. 释放 Windows 11 ARM64 镜像并**离线预注入驱动、固件与启动项**：
+   ```powershell
+   # 1. 释放 Windows 11 ARM64 专业版到 4Kn VHDX (W:)
+   dism /Apply-Image /ImageFile:"X:\sources\install.wim" /Index:6 /ApplyDir:W:\
+
+   # 2. 离线批量预注入 Release 中的全套开源驱动（GPU/触摸/音频/电源/传感器/性能/USB/蓝牙/按键/5G网卡）
+   dism /Image:W:\ /Add-Driver /Driver:"D:\WoA-socrates\drivers" /Recurse /ForceUnsigned
+
+   # 3. 预置 5G 基带常驻驱动与提取好的高通专有固件
+   Copy-Item -Force D:\WoA-socrates\drivers\SocratesModem\SocratesModem.sys W:\Windows\System32\drivers\
+   Copy-Item -Force D:\WoA-socrates\drivers\SocratesModem\socrates_modem_ctl.exe W:\Windows\System32\
+   Copy-Item -Recurse -Force .\socrates_fw_extracted\socrates_modem W:\Windows\System32\drivers\
+   Copy-Item -Recurse -Force .\socrates_fw_extracted\socrates_adsp  W:\Windows\System32\drivers\
+   Copy-Item -Recurse -Force D:\WoA-socrates W:\WoA-socrates
+
+   # 4. 生成 ARM64 EFI 引导并开启测试签名
+   bcdboot W:\Windows /s Y: /f UEFI
+   bcdedit /store Y:\EFI\Microsoft\Boot\BCD /set "{default}" testsigning on
+   bcdedit /store Y:\EFI\Microsoft\Boot\BCD /set "{default}" nointegritychecks on
+
+   # 5. 将 Y:\EFI 打包为 esp_efi.tar（随后推送到手机 winesp 分区）
+   tar -cf .\esp_efi.tar -C Y:\ EFI
+   ```
+3. 将 4Kn VHDX 在 `diskpart` 中设为 `offline disk`（保持挂载但脱机，以便只读读取裸分区偏移与长度，确保 NTFS 引导扇区 `OEM="NTFS    "` 且 `BytesPerSector=4096`）。
+
+#### 步骤 2：在 Android（Root）或 Recovery 中经 ADB 流式直写到手机 UFS
+1. **部署 EFI 引导到 `winesp`**：
+   ```bash
+   adb push esp_efi.tar /data/local/tmp/esp_efi.tar
+   adb shell "su -c 'mkdir -p /data/local/tmp/mnt_esp && mount -t vfat /dev/block/by-name/winesp /data/local/tmp/mnt_esp && rm -rf /data/local/tmp/mnt_esp/EFI && tar -xf /data/local/tmp/esp_efi.tar -C /data/local/tmp/mnt_esp && sync && umount /data/local/tmp/mnt_esp && rm -f /data/local/tmp/esp_efi.tar'"
+   ```
+   *(注：若在 Recovery 下已是 root shell，可去掉 `su -c` 直接执行。)*
+2. **通过 `adb forward` + `gzip -1` 流式写入 4Kn NTFS 分区到 `win11`**：
+   - 手机端监听端口并解压直写块设备：
+     ```bash
+     adb forward tcp:19877 tcp:19877
+     adb shell "su -c 'nc -l -p 19877 | gzip -d > /dev/block/by-name/win11 && sync && echo WIN11_STREAM_OK'"
+     ```
+   - 电脑端使用 Python 从脱机 4Kn VHDX 的 NTFS 分区起始偏移按 4 MB 分块读取，`zlib`（`level=1, wbits=16+MAX_WBITS`）实时压缩发送到 `127.0.0.1:19877`，流式写完后等待手机端输出 `WIN11_STREAM_OK`。
+3. 首次进入 Windows 11 后，在管理员命令行执行一次 `diskpart` → `select volume C` → `extend` 即可把 24 GiB 文件系统秒级扩展到整个 100–150 GB 的 `win11` 分区，并运行一次 `C:\WoA-socrates\Install-SocratesDrivers.ps1` 补齐测试公钥证书与 `SocratesModem` 自启服务。
+
+---
+
+### 方式二（备选）：USB 大容量存储（MSC）直连部署
+若手机已进入支持 USB MSC 的 Recovery/Mass Storage 模式，在电脑磁盘管理中将 `winesp` 分配为 `Y:`、`win11` 分配为 `W:`，然后直接执行：
 ```powershell
-# 假设 ISO 在 X:，Windows 分区在 W:，ESP 分区在 Y:，专业版索引为 6（请按 dism /Get-WimInfo 实际索引替换）
 dism /Apply-Image /ImageFile:"X:\sources\install.wim" /Index:6 /ApplyDir:W:\
-
-# 写入 ARM64 UEFI 引导文件
+dism /Image:W:\ /Add-Driver /Driver:"D:\WoA-socrates\drivers" /Recurse /ForceUnsigned
 bcdboot W:\Windows /s Y: /f UEFI
-
-# 开启测试签名模式（加载开源测试签名驱动必需）
 bcdedit /store Y:\EFI\Microsoft\Boot\BCD /set "{default}" testsigning on
 bcdedit /store Y:\EFI\Microsoft\Boot\BCD /set "{default}" nointegritychecks on
-```
-
-### 3. 预置专有固件与驱动安装包
-将上一步提取的固件与 Release 驱动包提前拷入 Windows 分区，进系统后可直接离线安装：
-```powershell
-# 1. 拷贝高通专有固件到 System32\drivers\
 Copy-Item -Recurse -Force .\socrates_fw_extracted\socrates_modem W:\Windows\System32\drivers\
 Copy-Item -Recurse -Force .\socrates_fw_extracted\socrates_adsp  W:\Windows\System32\drivers\
-
-# 2. 拷贝 Release 驱动包与安装脚本到 C:\WoA-socrates\
 Copy-Item -Recurse -Force D:\WoA-socrates W:\WoA-socrates
 ```
 

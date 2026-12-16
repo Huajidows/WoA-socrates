@@ -42,19 +42,24 @@
 - 在 `backup_socrates/` 下备份 `sda` GPT、`boot_a`、`modemst1`、`modemst2`、`fsg`、`fsc`、`persist`，校验每个备份文件非空且记录 SHA-256；
 - 运行 `python tools/Extract-SocratesFirmware.py --serial <SERIAL> --out ./socrates_fw_extracted`，核验 `socrates_modem/modem.mdt`、`socrates_modem/ipa_fws.mdt`、`socrates_adsp/adsp.mdt` 均已成功提取。
 
-#### 阶段 4：分区规划与 Windows 11 ARM64 释放（需我确认后执行）
+#### 阶段 4：分区规划与推荐快速部署（4Kn VHDX 离线预装驱动 + ADB/Recovery 流式直写，需我确认后执行）
 - 先只读检查手机当前 GPT 分区表，若尚未创建 `winesp`（512 MB FAT32）和 `win11`（NTFS，大小由我指定），向我展示分区方案并等待确认；
-- 分区就绪并挂载为 `Y:`（ESP）与 `W:`（Windows）后：
-  1. `dism /Apply-Image /ImageFile:"<ISO>:\sources\install.wim" /Index:<PRO_INDEX> /ApplyDir:W:\`；
-  2. `bcdboot W:\Windows /s Y: /f UEFI`；
-  3. 对 `Y:\EFI\Microsoft\Boot\BCD` 开启 `testsigning on` 与 `nointegritychecks on`；
-  4. 将 `socrates_fw_extracted\socrates_modem` 和 `socrates_adsp` 拷入 `W:\Windows\System32\drivers\`；
-  5. 将解压后的 Release 驱动包拷入 `W:\WoA-socrates\`。
+- **优先使用推荐的「电脑端 4Kn VHDX 离线预装 + ADB 流式直写」方案**（无需 MSC 模式，在 Android Root 或 Recovery 下均可直接完成）：
+  1. 在电脑端通过 `virtdisk.dll` 创建原生 **4Kn（4096B 逻辑/物理扇区）** 约 24 GiB VHDX，格式化为 4Kn NTFS 并挂载为 `W:`，另建临时 FAT32 VHD 挂载为 `Y:`；
+  2. `dism /Apply-Image /ImageFile:"<ISO>:\sources\install.wim" /Index:<PRO_INDEX> /ApplyDir:W:\`；
+  3. **离线批量预注入全套驱动**：`dism /Image:W:\ /Add-Driver /Driver:"<RELEASE>\drivers" /Recurse /ForceUnsigned`；
+  4. 预置 `SocratesModem.sys`、`socrates_modem_ctl.exe`、提取好的 `socrates_modem/` 与 `socrates_adsp/` 至 `W:\Windows\System32\drivers\`，并将 Release 驱动包拷入 `W:\WoA-socrates\`；
+  5. `bcdboot W:\Windows /s Y: /f UEFI`，对 `Y:\EFI\Microsoft\Boot\BCD` 开启 `testsigning on` 与 `nointegritychecks on`，打包 `Y:\EFI` 为 `esp_efi.tar`；
+  6. 将 `esp_efi.tar` 推送并解压至手机 `/dev/block/by-name/winesp`；
+  7. 将 4Kn VHDX 设为 `offline disk` 并校验 NTFS 引导扇区 `BytesPerSector == 4096`，通过 `adb -s <SERIAL> forward tcp:19877 tcp:19877` + 手机端 `nc -l -p 19877 | gzip -d > /dev/block/by-name/win11 && sync` 流式写入系统分区（写完核验 `WIN11_STREAM_OK`）。
+- （仅当我明确要求使用 USB MSC 模式时，才改用传统挂载 `Y:` / `W:` 直接 `dism /Apply-Image`。）
 
-#### 阶段 5：引导 Windows 11 并自动化安装驱动
+#### 阶段 5：引导 Windows 11 并完成收尾配置
 - 通过 `adb -s <SERIAL> reboot bootloader` → `fastboot -s <SERIAL> boot uefi/UEFI-socrates-v0.6-windows.img` 临时引导进入 Windows 11；
-- 待我完成 OOBE 并连上局域网（或提供 WinRM/SSH 入口）后，在手机 Windows 上以管理员身份运行 `C:\WoA-socrates\Install-SocratesDrivers.ps1`；
-- 安装完毕后执行干净重启并再次 `fastboot boot UEFI-socrates-v0.6-windows.img` 冷启动进入 Windows 11。
+- 待我完成 OOBE 并连上局域网（或提供 WinRM/SSH 入口）后，在手机 Windows 上以管理员身份执行：
+  1. `diskpart` 扩展 `C:` 卷至整个 `win11` 分区；
+  2. 运行 `C:\WoA-socrates\Install-SocratesDrivers.ps1` 导入测试公钥证书并注册 `SocratesModem`（`AUTO_START`）与 `SocratesNet`；
+- 完成后执行干净重启并再次 `fastboot boot UEFI-socrates-v0.6-windows.img` 冷启动进入 Windows 11。
 
 #### 阶段 6：全硬件与 5G 双卡实机验收
 - 核验设备管理器无关键感叹号（GPU / 触摸 / 音频 / 传感器 / 电源 / 性能调度 / `SocratesNet`）；
