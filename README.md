@@ -50,6 +50,9 @@ WoA-socrates/
 
 ## 快速安装指南（配合 GitHub Release 使用）
 
+- 📖 **完整图文/命令安装手册（含从微软官方服务器拉取 Windows 11 ARM64 镜像）**：[docs/INSTALL_GUIDE.md](docs/INSTALL_GUIDE.md)
+- 🤖 **给 AI Agent（Antigravity / Claude Code / Codex 等）自动化安装的专用提示词**：[docs/AGENT_AUTO_INSTALL_PROMPT.md](docs/AGENT_AUTO_INSTALL_PROMPT.md)
+
 > ⚠️ **声明与免责**：本仓库**不包含**任何高通专有闭源固件（`modem.mdt`、`adsp.mdt`、`ipa_fws.mdt` 等），也不包含任何个人设备 NV/EFS 数据或测试签名私钥。使用前请通过本仓库提供的脚本从**你自己的 Redmi K60 Pro 安卓系统**中提取固件。
 
 ### 1. 开启 Windows 测试签名模式

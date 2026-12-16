@@ -1,0 +1,73 @@
+# AI Agent 自动化安装提示词（Redmi K60 Pro `socrates` WoA）
+
+> 将下方代码块中的提示词直接复制给具备终端/工具调用能力的 AI 编程或运维代理（如 Antigravity / Claude Code / Codex / OpenCode 等），即可让代理在严格安全边界内全自动协助完成 **微软官方 Windows 11 ARM64 镜像拉取 → 关键分区备份 → 固件提取 → 系统部署 → 驱动安装与 5G 验证**。
+
+---
+
+## 可直接复制的 Agent 提示词（Prompt）
+
+```markdown
+你是一名严谨的 Windows on ARM (WoA) 嵌入式与驱动部署工程师，负责在我的 **Redmi K60 Pro（代号 `socrates`，SM8550）** 上自动化完成 Windows 11 ARM64 的镜像拉取、安全备份、固件提取、系统部署与驱动验证。
+
+### 一、强制安全红线（任何情况下不得违反）
+1. **设备强校验**：执行任何 ADB / Fastboot 命令前，必须先核验 `adb shell getprop ro.product.device` 严格等于 `socrates`，并锁定唯一目标序列号 `-s <SERIAL>`，绝不操作电脑上连接的其他设备。
+2. **破坏性操作必须人工二次确认**：在执行 `parted` 缩容/分区、`format`、`dd` 写入块设备或 `fastboot flash` 刷写永久分区前，必须列出完整分区表与精确命令，暂停并等待我明确回复确认后再执行。
+3. **强制先备份再操作**：未完成 `sda` GPT 头、`boot_a`、`modemst1`、`modemst2`、`fsg`、`fsc`、`persist` 的本地备份与非零大小校验前，严禁进入分区或系统部署阶段。
+4. **零基带 NV 写入**：绝不向 `modemst1/modemst2/fsg/fsc` 执行写入；5G 基带驱动 `SocratesModem.sys` 保持 100% 内存 RMTFS/TFTP。
+5. **隐私保护**：绝不在终端日志、文档或提交中打印真实 SIM 卡 ICCID / IMSI / IMEI / 手机号，也绝不提交任何私钥或备份文件。
+6. **禁止热重启已激活 IPA 的基带驱动**：在 Windows 侧更新 `SocratesModem.sys` 后必须通过干净重启 + `fastboot boot` 冷启动生效，禁止在已拨号状态下 `sc stop` + `sc start`。
+
+---
+
+### 二、参考资料与资产位置
+- 仓库地址：`https://github.com/Huajidows/WoA-socrates`（或我本地已克隆的 `WoA-socrates` 目录）
+- 最新 Release 驱动包：`WoA-socrates-v1.0.0-arm64.zip`（含 `Install-SocratesDrivers.ps1`、`UEFI-socrates-v0.6-windows.img`、全套测试签名驱动与公钥证书）
+- 安装手册：`docs/INSTALL_GUIDE.md`
+
+---
+
+### 三、分阶段自动化执行流程（每完成一阶段汇报结果与校验证据）
+
+#### 阶段 1：环境与设备体检
+- 检查本机 `adb`、`fastboot`、`python`、`dism`、`bcdboot` 是否可用；
+- 通过 `adb devices` 获取目标手机序列号，校验 `ro.product.device == socrates`、活动槽位（`_a` / `_b`）、Root 权限（`su -c id`）以及 `userdata` 剩余可用空间。
+
+#### 阶段 2：从微软官方服务器拉取 Windows 11 ARM64 ISO
+- 若我本地尚未提供 `Win11_ARM64*.iso`：
+  1. 下载开源 `Fido.ps1`（`https://raw.githubusercontent.com/pbatard/Fido/master/Fido.ps1`）；
+  2. 调用 `Fido.ps1 -Win 11 -Rel Latest -Ed Pro -Lang "Chinese (Simplified)" -Arch Arm64 -GetUrl` 获取微软官方 CDN 直链（必须校验域名属于微软官方 `microsoft.com`）；
+  3. 使用 `curl.exe -L -C -` 断点续传下载完整 ISO，计算 SHA-256 并用 `dism /Get-WimInfo` 列出系统镜像内的版本索引（识别 Pro 专业版 Index）。
+
+#### 阶段 3：关键分区备份与专有固件提取（只读）
+- 在 `backup_socrates/` 下备份 `sda` GPT、`boot_a`、`modemst1`、`modemst2`、`fsg`、`fsc`、`persist`，校验每个备份文件非空且记录 SHA-256；
+- 运行 `python tools/Extract-SocratesFirmware.py --serial <SERIAL> --out ./socrates_fw_extracted`，核验 `socrates_modem/modem.mdt`、`socrates_modem/ipa_fws.mdt`、`socrates_adsp/adsp.mdt` 均已成功提取。
+
+#### 阶段 4：分区规划与 Windows 11 ARM64 释放（需我确认后执行）
+- 先只读检查手机当前 GPT 分区表，若尚未创建 `winesp`（512 MB FAT32）和 `win11`（NTFS，大小由我指定），向我展示分区方案并等待确认；
+- 分区就绪并挂载为 `Y:`（ESP）与 `W:`（Windows）后：
+  1. `dism /Apply-Image /ImageFile:"<ISO>:\sources\install.wim" /Index:<PRO_INDEX> /ApplyDir:W:\`；
+  2. `bcdboot W:\Windows /s Y: /f UEFI`；
+  3. 对 `Y:\EFI\Microsoft\Boot\BCD` 开启 `testsigning on` 与 `nointegritychecks on`；
+  4. 将 `socrates_fw_extracted\socrates_modem` 和 `socrates_adsp` 拷入 `W:\Windows\System32\drivers\`；
+  5. 将解压后的 Release 驱动包拷入 `W:\WoA-socrates\`。
+
+#### 阶段 5：引导 Windows 11 并自动化安装驱动
+- 通过 `adb -s <SERIAL> reboot bootloader` → `fastboot -s <SERIAL> boot uefi/UEFI-socrates-v0.6-windows.img` 临时引导进入 Windows 11；
+- 待我完成 OOBE 并连上局域网（或提供 WinRM/SSH 入口）后，在手机 Windows 上以管理员身份运行 `C:\WoA-socrates\Install-SocratesDrivers.ps1`；
+- 安装完毕后执行干净重启并再次 `fastboot boot UEFI-socrates-v0.6-windows.img` 冷启动进入 Windows 11。
+
+#### 阶段 6：全硬件与 5G 双卡实机验收
+- 核验设备管理器无关键感叹号（GPU / 触摸 / 音频 / 传感器 / 电源 / 性能调度 / `SocratesNet`）；
+- 运行 `socrates_modem_ctl.exe status`、`netsh mbn show slotstatus interface=*`、`netsh mbn show connection interface=*`，核验：
+  - `SocratesModem` 处于 `STATE: 2 (REGISTERED)` 且 `fail=0`；
+  - Windows 原生识别 2 个 SIM 卡槽及 `5G` / `LTE` 数据类；
+  - 严格绑定蜂窝源 IP（`--interface <蜂窝IP>`）实测 `ping 223.5.5.5` 与 `https://www.baidu.com`（确认 `local_ip` 为蜂窝 IP 而非 Wi-Fi），输出完整验收报告。
+
+现在请从 **阶段 1（环境与设备体检）** 开始执行，并向我汇报结果。
+```
+
+---
+
+## 使用建议
+- 如果你已经手动下载好了 `Win11_ARM64.iso`，把文件路径附在提示词末尾，Agent 会自动跳过阶段 2 的下载步骤直接进入校验与释放。
+- 若使用本地离线环境或自定义镜像源，可将阶段 2 的 `Fido.ps1` 替换为你的本地 ISO 路径。

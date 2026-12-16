@@ -1,0 +1,173 @@
+# Redmi K60 Pro (`socrates`) Windows 11 ARM64 完整安装教程
+
+> 本文档面向 **Redmi K60 Pro（代号 `socrates`，Snapdragon 8 Gen 2 / SM8550）**，涵盖从微软官方服务器拉取 Windows 11 ARM64 镜像、备份关键分区、提取高通专有固件、分区部署系统、一键安装驱动到 5G 双卡验证的完整流程。
+
+---
+
+## 一、准备工作与前提条件
+
+1. **设备要求**
+   - Redmi K60 Pro (`socrates`)，已解锁 Bootloader（BL 锁）；
+   - 安卓系统已获取 Root（KernelSU / Magisk，用于备份分区与提取本机高通固件）；
+   - 预留至少 **64 GB** 可用 UFS 存储空间（建议 100–150 GB，用于 Windows 系统盘）。
+2. **电脑端工具**
+   - Windows 10/11 电脑（管理员 PowerShell）；
+   - `adb` 与 `fastboot`（Android Platform-Tools，已加入 PATH）；
+   - Python 3.10+；
+   - 下载本仓库最新 GitHub Release 中的 `WoA-socrates-v1.0.0-arm64.zip` 并解压至工作目录（下文记为 `D:\WoA-socrates\`）。
+
+---
+
+## 二、从微软官方服务器拉取 Windows 11 ARM64 安装镜像
+
+微软已正式面向公众提供 **Windows 11 ARM64 官方 ISO**（直连微软官方 CDN `software.download.prss.microsoft.com`）。推荐使用以下任意一种方式获取：
+
+### 方式 A：微软官网直接下载（最简单，推荐）
+1. 访问微软官方下载页：
+   - https://www.microsoft.com/software-download/windows11arm64
+2. 在 **「下载 Windows 11 磁盘映像 (ISO)（适用于基于 Arm64 的设备）」** 中选择 `Windows 11 (multi-edition ISO for Arm64 devices)` → 选择语言（如 `Chinese (Simplified)` 或 `English`）→ 点击 **「64-bit Download」** 获取微软直链并下载。
+
+### 方式 B：命令行自动获取微软官方直链（`Fido.ps1`，适合自动化/脚本）
+在电脑端管理员 PowerShell 中运行开源脚本 [Fido](https://github.com/pbatard/Fido) 直接向微软官方 API 请求 ARM64 ISO 下载链接：
+```powershell
+# 下载 Fido 官方脚本（仅调用微软官方下载接口，不经过第三方镜像源）
+Invoke-WebRequest -Uri "https://raw.githubusercontent.com/pbatard/Fido/master/Fido.ps1" -OutFile ".\Fido.ps1"
+
+# 获取 Windows 11 ARM64 中文简体最新正式版直链并下载
+$url = powershell -ExecutionPolicy Bypass -File .\Fido.ps1 -Win 11 -Rel Latest -Ed Pro -Lang "Chinese (Simplified)" -Arch Arm64 -GetUrl
+Write-Host "Microsoft Official ARM64 ISO URL: $url"
+curl.exe -L -C - -o .\Win11_ARM64_zh-CN.iso $url
+```
+> 提示：若需特定版本（如 24H2 / 25H2 预览版），也可使用 [UUP dump](https://uupdump.net/) 选择 `arm64` 构建官方原版 ISO（同样从微软官方 Windows Update 服务器拉取 ESD 组装）。
+
+### 验证并挂载 ISO
+```powershell
+# 核对文件哈希（可与微软下载页给出的 SHA-256 比对）
+Get-FileHash .\Win11_ARM64_zh-CN.iso -Algorithm SHA256
+
+# 挂载 ISO，记下盘符（例如 X:）
+$mnt = Mount-DiskImage -ImagePath (Resolve-Path .\Win11_ARM64_zh-CN.iso) -PassThru
+$isoDrive = ($mnt | Get-Volume).DriveLetter + ":"
+Write-Host "Mounted at $isoDrive"
+
+# 查看镜像内的版本索引（通常 Pro 专业版为 Index 6 或通过 Name 确认）
+dism /Get-WimInfo /WimFile:"$isoDrive\sources\install.wim"
+```
+
+---
+
+## 三、关键分区安全备份（必做！不可跳过）
+
+在修改任何分区之前，**务必先在 Android 下通过 ADB 备份分区表、启动镜像与基带校准分区**：
+```bash
+mkdir -p backup_socrates
+adb shell "su -c 'dd if=/dev/block/sda bs=4096 count=1024'" > backup_socrates/sda_gpt_backup.bin
+adb shell "su -c 'cat /dev/block/by-name/boot_a'" > backup_socrates/boot_a_orig.img
+adb shell "su -c 'cat /dev/block/by-name/modemst1'" > backup_socrates/modemst1.bin
+adb shell "su -c 'cat /dev/block/by-name/modemst2'" > backup_socrates/modemst2.bin
+adb shell "su -c 'cat /dev/block/by-name/fsg'" > backup_socrates/fsg.bin
+adb shell "su -c 'cat /dev/block/by-name/fsc'" > backup_socrates/fsc.bin
+adb shell "su -c 'cat /dev/block/by-name/persist'" > backup_socrates/persist.img
+```
+> ⚠️ **请妥善离线保存 `backup_socrates/`**，切勿上传到任何公开网络（其中包含本机校准与隐私信息）。
+
+---
+
+## 四、从本机安卓提取高通专有固件
+
+本仓库不分发高通闭源固件，请连接手机（Android + USB 调试 + Root）运行提取脚本：
+```bash
+python tools/Extract-SocratesFirmware.py --out ./socrates_fw_extracted
+```
+脚本会先校验机型为 `socrates`，随后自动提取：
+- `socrates_fw_extracted/socrates_modem/`（`modem.*`, `ipa_fws.*`, `mba.*`, `qdsp6m.*` 等）
+- `socrates_fw_extracted/socrates_adsp/`（`adsp.*`, `battmgr.*`, `a740_zap.*` 等）
+
+---
+
+## 五、分区与部署 Windows 11 ARM64 镜像
+
+### 1. 划分 Windows 分区
+在 Recovery / Android（`parted`）下从 `userdata` 末尾缩容分出两个分区（4Kn 扇区对齐）：
+- **`winesp`**（FAT32，512 MB，EFI 系统分区）
+- **`win11`**（NTFS，推荐 100–150 GB，Windows 系统盘）
+
+> 提示：若使用电脑端通过 USB 大容量存储（MSC）挂载 UFS 分区，在 Windows 磁盘管理或 `diskpart` 中为 `winesp` 分配盘符 `Y:`、为 `win11` 分配盘符 `W:`。
+
+### 2. 释放 Windows 11 ARM64 系统镜像
+```powershell
+# 假设 ISO 在 X:，Windows 分区在 W:，ESP 分区在 Y:，专业版索引为 6（请按 dism /Get-WimInfo 实际索引替换）
+dism /Apply-Image /ImageFile:"X:\sources\install.wim" /Index:6 /ApplyDir:W:\
+
+# 写入 ARM64 UEFI 引导文件
+bcdboot W:\Windows /s Y: /f UEFI
+
+# 开启测试签名模式（加载开源测试签名驱动必需）
+bcdedit /store Y:\EFI\Microsoft\Boot\BCD /set "{default}" testsigning on
+bcdedit /store Y:\EFI\Microsoft\Boot\BCD /set "{default}" nointegritychecks on
+```
+
+### 3. 预置专有固件与驱动安装包
+将上一步提取的固件与 Release 驱动包提前拷入 Windows 分区，进系统后可直接离线安装：
+```powershell
+# 1. 拷贝高通专有固件到 System32\drivers\
+Copy-Item -Recurse -Force .\socrates_fw_extracted\socrates_modem W:\Windows\System32\drivers\
+Copy-Item -Recurse -Force .\socrates_fw_extracted\socrates_adsp  W:\Windows\System32\drivers\
+
+# 2. 拷贝 Release 驱动包与安装脚本到 C:\WoA-socrates\
+Copy-Item -Recurse -Force D:\WoA-socrates W:\WoA-socrates
+```
+
+---
+
+## 六、引导进入 Windows 11 并一键安装驱动
+
+### 1. 临时引导进入 Windows（推荐，不覆盖安卓 boot）
+手机重启进入 Fastboot（`adb reboot bootloader`），在电脑运行：
+```bash
+fastboot boot D:\WoA-socrates\uefi\UEFI-socrates-v0.6-windows.img
+```
+首次开机进入 Windows 11 OOBE 完成基础设置（若未联网可在 OOBE 界面按 `Shift+F10` 输入 `OOBE\BYPASSNRO` 跳过联网账号）。
+
+### 2. 一键安装全套驱动（含 5G 双卡基带）
+进入桌面后，打开 **管理员 PowerShell** 执行：
+```powershell
+cd C:\WoA-socrates
+Set-ExecutionPolicy Bypass -Scope Process -Force
+.\Install-SocratesDrivers.ps1
+```
+脚本会自动完成：
+1. 校验并开启 `testsigning`；
+2. 导入测试签名公钥证书至 `Root` 与 `TrustedPublisher`；
+3. 按顺序安装 GPU（Adreno 740）、触摸、ADSP、音频、电源电池、传感器、性能调度、USB、蓝牙、按键驱动；
+4. 部署 `SocratesModem.sys`（配置为 `AUTO_START`）并安装 `SocratesNet`（MBBCx 1.0 + MBIMEx 2.0 5G 蜂窝网卡）。
+
+完成后**重启手机**，再次执行 `fastboot boot UEFI-socrates-v0.6-windows.img` 冷启进入 Windows 11 即可启用全部硬件。
+
+---
+
+## 七、功能验证与常用操作
+
+### 1. 5G 蜂窝与双卡验证
+```powershell
+# 查看基带注网、频段、RSRP/SNR 状态
+socrates_modem_ctl.exe status
+
+# 查看 Windows 原生双卡槽状态与 5G 制式
+netsh mbn show slotstatus interface=*
+netsh mbn show connection interface=*
+
+# 切换 SIM 1 / SIM 2（也可直接在 设置 -> 网络和 Internet -> 蜂窝网络 切换）
+C:\WoA-socrates\tools\Switch-CellularSim.ps1 -Slot 1
+C:\WoA-socrates\tools\Switch-CellularSim.ps1 -Slot 2
+```
+
+### 2. Wi-Fi 7 (`WCN7850`) 说明
+因高通闭源 Wi-Fi 驱动不可在开源仓库中二次分发，请自行安装适用于 SM8550/WCN7850 的高通 OEM 驱动或开源 `Ath12kWifi`。
+
+### 3. 回切安卓 / 故障回滚
+- **临时引导模式**：直接在 Windows 中点击「重启」即可自动回到原生 Android，完全不破坏安卓系统；
+- **如刷入了双启动镜像需还原**：在 Fastboot 下刷回第 3 步备份的原厂镜像：
+  ```bash
+  fastboot flash boot_a backup_socrates/boot_a_orig.img
+  ```
