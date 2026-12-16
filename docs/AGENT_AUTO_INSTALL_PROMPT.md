@@ -42,8 +42,11 @@
 - 在 `backup_socrates/` 下备份 `sda` GPT、`boot_a`、`modemst1`、`modemst2`、`fsg`、`fsc`、`persist`，校验每个备份文件非空且记录 SHA-256；
 - 运行 `python tools/Extract-SocratesFirmware.py --serial <SERIAL> --out ./socrates_fw_extracted`，核验 `socrates_modem/modem.mdt`、`socrates_modem/ipa_fws.mdt`、`socrates_adsp/adsp.mdt` 均已成功提取。
 
-#### 阶段 4：分区规划与推荐快速部署（4Kn VHDX 离线预装驱动 + ADB/Recovery 流式直写，需我确认后执行）
-- 先只读检查手机当前 GPT 分区表，若尚未创建 `winesp`（512 MB FAT32）和 `win11`（NTFS，大小由我指定），向我展示分区方案并等待确认；
+#### 阶段 4：重分区、格式化与推荐快速部署（4Kn VHDX 离线预装驱动 + ADB/Recovery 流式直写，需我确认后执行）
+- 先只读检查手机当前 `sda` GPT 分区表与总 4K 扇区数，备份头 6 扇区 + 尾 5 扇区拼接为 `backup_socrates/gpt_both0_stock.bin`（45,056 字节）；
+- 若尚未创建 `winesp`（512 MiB FAT32）和 `win11`（NTFS，大小由我指定）：
+  1. 向我展示精确的 4Kn（256 扇区 = 1 MiB 对齐）分区表方案及格式化命令，等待我明确确认；
+  2. 确认后刷入新 GPT（或 Recovery `parted`），随后格式化 `userdata`（F2FS）、`winesp`（`mkfs.vfat -F 32 -S 4096`）并校验 `/dev/block/by-name/{userdata,winesp,win11}` 节点就绪；
 - **优先使用推荐的「电脑端 4Kn VHDX 离线预装 + ADB 流式直写」方案**（无需 MSC 模式，在 Android Root 或 Recovery 下均可直接完成）：
   1. 在电脑端通过 `virtdisk.dll` 创建原生 **4Kn（4096B 逻辑/物理扇区）** 约 24 GiB VHDX，格式化为 4Kn NTFS 并挂载为 `W:`，另建临时 FAT32 VHD 挂载为 `Y:`；
   2. `dism /Apply-Image /ImageFile:"<ISO>:\sources\install.wim" /Index:<PRO_INDEX> /ApplyDir:W:\`；
@@ -54,12 +57,15 @@
   7. 将 4Kn VHDX 设为 `offline disk` 并校验 NTFS 引导扇区 `BytesPerSector == 4096`，通过 `adb -s <SERIAL> forward tcp:19877 tcp:19877` + 手机端 `nc -l -p 19877 | gzip -d > /dev/block/by-name/win11 && sync` 流式写入系统分区（写完核验 `WIN11_STREAM_OK`）。
 - （仅当我明确要求使用 USB MSC 模式时，才改用传统挂载 `Y:` / `W:` 直接 `dism /Apply-Image`。）
 
-#### 阶段 5：引导 Windows 11 并完成收尾配置
-- 通过 `adb -s <SERIAL> reboot bootloader` → `fastboot -s <SERIAL> boot uefi/UEFI-socrates-v0.6-windows.img` 临时引导进入 Windows 11；
+#### 阶段 5：引导 Windows 11、收尾配置与可选双启动菜单合成
+- 先通过 `adb -s <SERIAL> reboot bootloader` → `fastboot -s <SERIAL> boot uefi/UEFI-socrates-v0.6-windows.img` 临时引导进入 Windows 11；
 - 待我完成 OOBE 并连上局域网（或提供 WinRM/SSH 入口）后，在手机 Windows 上以管理员身份执行：
   1. `diskpart` 扩展 `C:` 卷至整个 `win11` 分区；
   2. 运行 `C:\WoA-socrates\Install-SocratesDrivers.ps1` 导入测试公钥证书并注册 `SocratesModem`（`AUTO_START`）与 `SocratesNet`；
-- 完成后执行干净重启并再次 `fastboot boot UEFI-socrates-v0.6-windows.img` 冷启动进入 Windows 11。
+- 若我需要开机双启动菜单（保留我的原厂/KernelSU/Magisk Root）：
+  1. 使用 `python tools/patch_socrates_dualboot.py --orig backup_socrates/boot_a_orig.img --shim uefi/BootShim.Dualboot.bin --fd uefi/SILICIUM_UEFI_socrates_v06_dualboot.fd --out boot_a_socrates_dualboot.img` 合成双启动镜像；
+  2. 先 `fastboot -s <SERIAL> boot boot_a_socrates_dualboot.img` 临时验证菜单可进双系统，经我确认后再 `fastboot -s <SERIAL> flash boot_a boot_a_socrates_dualboot.img`；
+- 若我后续要求**彻底还原原厂单系统安卓**（需我再次确认）：刷回 `backup_socrates/boot_a_orig.img` 与 `backup_socrates/gpt_both0_stock.bin`，并执行 `fastboot format:f2fs userdata` 恢复满容量安卓。
 
 #### 阶段 6：全硬件与 5G 双卡实机验收
 - 核验设备管理器无关键感叹号（GPU / 触摸 / 音频 / 传感器 / 电源 / 性能调度 / `SocratesNet`）；

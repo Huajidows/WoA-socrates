@@ -85,12 +85,69 @@ python tools/Extract-SocratesFirmware.py --out ./socrates_fw_extracted
 
 ---
 
-## 五、分区与部署 Windows 11 ARM64 系统（含离线预装驱动）
+## 五、UFS 重分区、格式化与系统部署（含离线预装驱动）
 
-### 1. 划分 Windows 分区
-在 Recovery（TWRP / OrangeFox）或 Android Root 下使用 `parted` 从 `userdata` 末尾缩容分出两个 **4Kn 对齐**分区：
-- **`winesp`**（FAT32，512 MB，EFI 系统分区）
-- **`win11`**（NTFS，推荐 100–150 GB，Windows 系统盘）
+### 1. 重分区全步骤（4Kn UFS `sda` 扩展 128 项 GPT + 缩容 `userdata`）
+
+> ⚠️ **高危操作提示**：Redmi K60 Pro 的 UFS 4.0（`sda`）逻辑/物理扇区均为 **4096 字节（4Kn）**，原厂 GPT 仅声明 `num_parts = 32`（第 32 项即为 `userdata`）。重分区前请务必确认已完成第三节的完整备份（尤其是 `sda` 头部/尾部原始 GPT 与 `boot_a`、`modemst1/2`、`fsg`、`fsc`、`persist`）并备份好手机里的个人数据（缩容 `userdata` 后需要格式化 `userdata`）。
+
+#### 1.1 备份原厂完整 GPT 头尾（生成可无损还原的 `gpt_both0_stock.bin`）
+在 Android（Root）或 Recovery 下读取 `sda` 开头 6 个 4K 扇区（MBR + 主 GPT 头 + 4 扇区条目区）与末尾 5 个 4K 扇区（备份条目区 + 备份 GPT 头）：
+```bash
+mkdir -p backup_socrates
+# 读取 sda 总扇区数（512GB 机型通常为 124331008 个 4K 扇区）
+TOTAL_4K=$(adb shell "su -c 'blockdev --getsize64 /dev/block/sda'" | tr -d '\r')
+LAST_5=$((TOTAL_4K / 4096 - 5))
+
+adb shell "su -c 'dd if=/dev/block/sda bs=4096 count=6'" > backup_socrates/sda_gpt_head.bin
+adb shell "su -c 'dd if=/dev/block/sda bs=4096 skip=$LAST_5 count=5'" > backup_socrates/sda_gpt_tail.bin
+
+# 拼接成 11 扇区（45056 字节）原厂 gpt_both0_stock.bin，可用于 Fastboot 一键还原原厂分区表
+cat backup_socrates/sda_gpt_head.bin backup_socrates/sda_gpt_tail.bin > backup_socrates/gpt_both0_stock.bin
+```
+
+#### 1.2 划分 Windows 分区（推荐 1 MiB = 256 × 4K 扇区对齐）
+推荐在 Recovery（TWRP / OrangeFox）中使用 `sgdisk` / `parted`，或离线生成双系统 `gpt_both0_socrates.bin` 后通过 Fastboot 写入：
+- **方式 A（Fastboot 刷写离线生成的精确 GPT，推荐，不破坏 1..31 原厂分区）**：
+  - 保留 1..31 号分区字节级不变，将 GPT 条目数从 `32` 扩展至 `128`（利用原厂已预留的 4 扇区条目空间 `LBA 2..5`），缩容第 32 号 `userdata`（例如从末尾留出 `150 GiB`），依次追加：
+    - `sda33` (`winesp`)：`512 MiB`，Type GUID `C12A7328-F81F-11D2-BA4B-00A0C93EC93B`（EFI System Partition）
+    - `sda34` (`winstage`)：`10 GiB`，Type GUID `EBD0A0A2-B9E5-4433-87C0-68B6B72699C7`（可选暂存/WinPE 分区）
+    - `sda35` (`win11`)：剩余约 `139.5 GiB`，Type GUID `EBD0A0A2-B9E5-4433-87C0-68B6B72699C7`（Windows 11 系统盘）
+  - 刷入新 GPT 并重启到 Recovery/Android 生效：
+    ```bash
+    fastboot flash partition:0 gpt_both0_socrates_150g.bin
+    fastboot reboot recovery   # 或 fastboot reboot
+    ```
+- **方式 B（在 Recovery 中直接用 `parted` 手动分区）**：
+  ```bash
+  adb shell
+  parted /dev/block/sda
+  (parted) unit s
+  (parted) print                      # 记下 userdata(32) 的起始扇区 Start 与结束扇区 End
+  (parted) rm 32                      # 删除原 userdata（数据会清空！）
+  (parted) mkpart userdata <Start> <NewEnd>
+  (parted) mkpart winesp fat32 <EspStart> <EspEnd>      # 512 MiB，1 MiB (256s) 对齐
+  (parted) set 33 esp on
+  (parted) mkpart win11 ntfs <WinStart> <OldEnd>        # 剩余空间，1 MiB 对齐
+  (parted) quit
+  ```
+
+#### 1.3 格式化新分区（务必 4Kn 对齐！）
+在 Recovery（或 Android Root）中执行格式化，确保分区表重读且文件系统块大小与 4Kn UFS 匹配：
+```bash
+# 1. 格式化缩容后的 userdata（使安卓重新识别新容量；如在 Recovery 也可直接点「格式化 Data」）
+mkfs.f2fs -f -O extra_attr,inode_checksum,sb_checksum,compression /dev/block/by-name/userdata
+# 或在 Fastboot 下执行：fastboot format:f2fs userdata
+
+# 2. 格式化 winesp 为 4Kn FAT32（-S 4096 扇区大小）
+mkfs.vfat -F 32 -S 4096 -n WINESP /dev/block/by-name/winesp
+
+# 3. 格式化 win11 为 4Kn NTFS（若使用下方「方式一 ADB 流式直写 4Kn VHDX」，此步可省略，流式写入会直接覆盖 NTFS 头）
+mkfs.ntfs -f -s 4096 -L WIN11 /dev/block/by-name/win11
+
+# 4. 校验三个分区块设备均已识别
+ls -l /dev/block/by-name/userdata /dev/block/by-name/winesp /dev/block/by-name/win11
+```
 
 ---
 
@@ -203,9 +260,61 @@ C:\WoA-socrates\tools\Switch-CellularSim.ps1 -Slot 2
 ### 2. Wi-Fi 7 (`WCN7850`) 说明
 因高通闭源 Wi-Fi 驱动不可在开源仓库中二次分发，请自行安装适用于 SM8550/WCN7850 的高通 OEM 驱动或开源 `Ath12kWifi`。
 
-### 3. 回切安卓 / 故障回滚
-- **临时引导模式**：直接在 Windows 中点击「重启」即可自动回到原生 Android，完全不破坏安卓系统；
-- **如刷入了双启动镜像需还原**：在 Fastboot 下刷回第 3 步备份的原厂镜像：
-  ```bash
-  fastboot flash boot_a backup_socrates/boot_a_orig.img
-  ```
+### 3. 双启动菜单镜像合成制作（保留你自己的 Root / KernelSU / Magisk）
+
+本仓库提供无损、可逆的单槽双启动合成工具 [tools/patch_socrates_dualboot.py](../tools/patch_socrates_dualboot.py)，可将**任意原厂 / KernelSU / Magisk 修补过的 Android `boot_a.img`** 与 512 字节 `BootShim.Dualboot.bin`（PMK8550 SDAM2 `SHKY` 邮箱）及 3 MiB `SILICIUM_UEFI_socrates_v06_dualboot.fd` 合成为带开机菜单的 `boot_a_socrates_dualboot.img`：
+
+1. **提取你当前正在使用的 `boot_a.img`**（Android Root 下执行）：
+   ```bash
+   adb shell "su -c 'cat /dev/block/by-name/boot_a'" > boot_a_mine.img
+   ```
+2. **在电脑上合成双启动镜像**（Release 压缩包的 `uefi/` 目录已包含 `BootShim.Dualboot.bin` 与 `SILICIUM_UEFI_socrates_v06_dualboot.fd`）：
+   ```bash
+   python tools/patch_socrates_dualboot.py \
+     --orig boot_a_mine.img \
+     --shim uefi/BootShim.Dualboot.bin \
+     --fd   uefi/SILICIUM_UEFI_socrates_v06_dualboot.fd \
+     --out  boot_a_socrates_dualboot.img
+   ```
+   *(注：脚本自带头校验，要求输入为 SM8550 Android Boot Image v4 且内核为未压缩 ARM64 `Image`；如需还原，可运行 `python tools/patch_socrates_dualboot.py --unpatch ...` 无损恢复原 `boot_a.img`。)*
+3. **先临时启动验证，确认正常再永久刷入**：
+   ```bash
+   # 先临时测试（不改写分区，安全！）
+   fastboot boot boot_a_socrates_dualboot.img
+
+   # 确认双启动菜单可正常选进 Android 与 Windows 后，再刷入 boot_a（或当前活动槽位）
+   fastboot flash boot_a boot_a_socrates_dualboot.img
+   ```
+   - **开机按键操作**：开机出现双启动菜单时，使用**音量键**选择 Android / Windows 11，按**电源键**确认进入。
+
+---
+
+### 4. 回切安卓 / 还原原厂分区表 + 格式化全步骤（退回单系统安卓）
+
+- **仅临时回切安卓**：
+  - 临时引导模式：在 Windows 中直接点「重启」即可自动回到 Android；
+  - 双启动菜单模式：重启后在开机菜单选择 Android 即可。
+- **彻底卸载 Windows、还原原厂单系统完整容量（GPT 还原 + 格式化）**：
+  > ⚠️ 此操作会清空 `userdata` 与 `win11` 内的全部数据，请提前备份个人文件！
+  1. **还原原厂 `boot_a`（如曾刷入双启动镜像）**：
+     ```bash
+     fastboot flash boot_a backup_socrates/boot_a_orig.img
+     ```
+  2. **还原原厂 GPT 分区表（恢复 32 分区完整容量 `userdata`）**：
+     ```bash
+     fastboot flash partition:0 backup_socrates/gpt_both0_stock.bin
+     fastboot reboot bootloader
+     ```
+  3. **重新格式化 `userdata` 使安卓识别满容量**：
+     - 方式 A（Fastboot 直接格式化）：
+       ```bash
+       fastboot format:f2fs userdata
+       fastboot reboot
+       ```
+     - 方式 B（进 Recovery 格式化）：
+       ```bash
+       fastboot reboot recovery
+       # 在 TWRP / OrangeFox 中选择「清除 -> 格式化 Data 分区（输入 yes）」，或经 adb shell 执行：
+       # mkfs.f2fs -f -O extra_attr,inode_checksum,sb_checksum,compression /dev/block/by-name/userdata
+       ```
+  4. **开机核验**：进入安卓后在「设置 → 存储」确认已恢复原厂完整容量，基带/IMEI/双卡正常。
