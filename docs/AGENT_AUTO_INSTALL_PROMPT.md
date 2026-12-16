@@ -22,6 +22,7 @@
 ### 二、参考资料与资产位置
 - 仓库地址：`https://github.com/Huajidows/WoA-socrates`（或我本地已克隆的 `WoA-socrates` 目录）
 - 最新 Release 驱动包：`WoA-socrates-v1.0.0-arm64.zip`（含 `Install-SocratesDrivers.ps1`、`UEFI-socrates-v0.6-windows.img`、全套测试签名驱动与公钥证书）
+- Wi-Fi 7 驱动（可选单独拉取）：Qualcomm `qcwlanhmt8380` `1.0.4458.2600`（WHQL 签名，来源：[SharkyWoA/UEFI-sheng Releases](https://github.com/SharkyWoA/UEFI-sheng/releases) `QcomWcn7850Wifi` 目录，或 Microsoft Update Catalog；开源替代：[UniXNU/Ath12kWifi](https://github.com/UniXNU/Ath12kWifi)）
 - 安装手册：`docs/INSTALL_GUIDE.md`
 
 ---

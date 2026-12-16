@@ -257,8 +257,16 @@ C:\WoA-socrates\tools\Switch-CellularSim.ps1 -Slot 1
 C:\WoA-socrates\tools\Switch-CellularSim.ps1 -Slot 2
 ```
 
-### 2. Wi-Fi 7 (`WCN7850`) 说明
-因高通闭源 Wi-Fi 驱动不可在开源仓库中二次分发，请自行安装适用于 SM8550/WCN7850 的高通 OEM 驱动或开源 `Ath12kWifi`。
+### 2. Wi-Fi 7 (`WCN7850` / `PCI\VEN_17CB&DEV_1107`) 驱动来源与安装
+本机已实测通过的 Wi-Fi 7 驱动为 **Qualcomm `qcwlanhmt8380` `1.0.4458.2600`（`2025/10/16`，微软官方 WHQL 签名）**。因属于高通闭源驱动，本仓库不直接二次打包，请通过以下上游来源获取：
+- **来源 1（最方便，已验证同版本）**：前往上游 [SharkyWoA/UEFI-sheng Releases](https://github.com/SharkyWoA/UEFI-sheng/releases) 下载对应发行包，取出其中的 `drivers/QcomWcn7850Wifi/`（内含 `qcwlanhmt8380.inf` / `.sys` / `.cat`）；
+- **来源 2（微软官方渠道）**：在 [Microsoft Update Catalog](https://www.catalog.update.microsoft.com/Search.aspx?q=Qualcomm+FastConnect+7800) 搜索 `Qualcomm FastConnect 7800`（ARM64 / `hmt8380`、`1.0.4458.2600` 或更新版本）；
+- **来源 3（开源替代）**：[UniXNU/Ath12kWifi](https://github.com/UniXNU/Ath12kWifi)。
+
+获取后将其放入 `C:\WoA-socrates\drivers\QcomWcn7850Wifi\`，或在管理员终端执行：
+```powershell
+pnputil /add-driver .\QcomWcn7850Wifi\qcwlanhmt8380.inf /install
+```
 
 ### 3. 双启动菜单镜像合成制作（保留你自己的 Root / KernelSU / Magisk）
 

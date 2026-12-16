@@ -23,7 +23,7 @@
 | **USB** | `QcomUsb.sys` | ✅ 可用 | USB 控制器正常工作 |
 | **蓝牙** | `QcomBt7850.sys` | ✅ 可用 | FastConnect 7800 蓝牙 |
 | **实体按键** | `ShengKeys.sys` | ✅ 可用 | 音量键 / 电源键 GPIO |
-| **Wi-Fi 7** | FastConnect 7800 (`WCN7850`) | ⚠️ 需自备 | 请使用对应高通 OEM 驱动或开源 `Ath12kWifi` |
+| **Wi-Fi 7** | FastConnect 7800 (`WCN7850`, `qcwlanhmt8380` `1.0.4458.2600`) | ✅ 可用（需单独获取） | 微软 WHQL 签名闭源驱动，可从 [SharkyWoA/UEFI-sheng Releases](https://github.com/SharkyWoA/UEFI-sheng/releases)（`QcomWcn7850Wifi`）或 [Microsoft Update Catalog](https://www.catalog.update.microsoft.com/Search.aspx?q=Qualcomm+FastConnect+7800) 获取；开源备选：[UniXNU/Ath12kWifi](https://github.com/UniXNU/Ath12kWifi) |
 
 ---
 
