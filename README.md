@@ -6,6 +6,10 @@
 [![OS](https://img.shields.io/badge/OS-Windows%2011%20ARM64%2024H2%2F25H2-blue)]()
 [![Modem](https://img.shields.io/badge/Cellular-5G%20NR%20SA%20%2F%20MBBCx%20%2F%20Dual--SIM-brightgreen)]()
 
+> **🚀 推荐安装方式：AI Agent 自动化安装**
+> - 🤖 **一键复制 Agent 自动化安装提示词**：[`docs/AGENT_AUTO_INSTALL_PROMPT.md`](docs/AGENT_AUTO_INSTALL_PROMPT.md)（复制给 Antigravity / Claude Code / Codex 等代理，自动完成微软官方 ARM64 ISO 拉取、关键分区备份、固件提取、4Kn VHDX 离线预装驱动 + ADB 流式直写与 5G 验收）
+> - 📖 **手动完整安装教程（含重分区 / 还原分区 / 双启动菜单合成）**：[`docs/INSTALL_GUIDE.md`](docs/INSTALL_GUIDE.md)
+
 ---
 
 ## 硬件适配状态（Hardware Status）
@@ -50,8 +54,8 @@ WoA-socrates/
 
 ## 快速安装指南（配合 GitHub Release 使用）
 
-- 📖 **完整图文/命令安装手册（含从微软官方服务器拉取 Windows 11 ARM64 镜像）**：[docs/INSTALL_GUIDE.md](docs/INSTALL_GUIDE.md)
-- 🤖 **给 AI Agent（Antigravity / Claude Code / Codex 等）自动化安装的专用提示词**：[docs/AGENT_AUTO_INSTALL_PROMPT.md](docs/AGENT_AUTO_INSTALL_PROMPT.md)
+- ⭐ **推荐方式 — AI Agent 自动化安装**：直接打开 [`docs/AGENT_AUTO_INSTALL_PROMPT.md`](docs/AGENT_AUTO_INSTALL_PROMPT.md)，复制其中的提示词给支持终端的 AI 代理（如 Antigravity / Claude Code / Codex），在安全护栏内自动完成镜像拉取、备份、重分区确认、4Kn VHDX 离线预装驱动、ADB 流式直写与 5G 实机验收。
+- 📖 **手动完整安装教程**：直接打开 [`docs/INSTALL_GUIDE.md`](docs/INSTALL_GUIDE.md)（包含从微软官方服务器拉取 ARM64 镜像、4Kn 重分区与原厂还原格式化、ADB 流式安装、双启动菜单合成及 Wi-Fi 7 驱动来源）。
 
 > ⚠️ **声明与免责**：本仓库**不包含**任何高通专有闭源固件（`modem.mdt`、`adsp.mdt`、`ipa_fws.mdt` 等），也不包含任何个人设备 NV/EFS 数据或测试签名私钥。使用前请通过本仓库提供的脚本从**你自己的 Redmi K60 Pro 安卓系统**中提取固件。
 
