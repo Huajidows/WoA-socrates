@@ -1,0 +1,74 @@
+; SPDX-License-Identifier: BSD-2-Clause-Patent
+; SocratesNet.inf - Windows 11 MBBCx 1.0 + NetAdapterCx 2.4 + MBIMEx 2.0
+; Native 5G Mobile Broadband Driver for Redmi K60 Pro (SM8550 / Snapdragon X70)
+
+[Version]
+Signature   = "$Windows NT$"
+Class       = Net
+ClassGUID   = {4d36e972-e325-11ce-bfc1-08002be10318}
+Provider    = %ManufacturerName%
+DriverVer   = 12/16/2026,3.0.0.0
+CatalogFile = SocratesNet.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+SocratesNet.sys = 1
+
+[Manufacturer]
+%ManufacturerName% = SocratesNet,NTARM64
+
+[SocratesNet.NTARM64]
+%DeviceDesc% = SocratesNet.ndi, ROOT\SocratesNet
+
+[SocratesNet.ndi]
+Characteristics    = 0x1       ; NCF_VIRTUAL
+*IfType            = 243       ; IF_TYPE_WWANPP
+*MediaType         = 9         ; NdisMediumWirelessWan
+*PhysicalMediaType = 8         ; NdisPhysicalMediumWirelessWan
+EnableDhcp         = 0
+AddReg             = SocratesNet.Reg
+CopyFiles          = SocratesNet.CopyFiles
+
+[SocratesNet.Reg]
+HKR, Ndi,            Service,    0, "SocratesNet"
+HKR, Ndi\Interfaces, UpperRange, 0, "flpp4, flpp6"
+HKR, Ndi\Interfaces, LowerRange, 0, "ppip"
+HKR, , AllowDriverToOverrideDeviceName, 0x00010001, 1
+HKR, NetworkInterface, *IfConnectorPresent, 0x00010001, 1
+HKR, NetworkInterface, *ConnectionType,     0x00010001, 1
+HKR, NetworkInterface, *DirectionType,      0x00010001, 0
+HKR, NetworkInterface, *AccessType,         0x00010001, 2
+HKR, NetworkInterface, *HardwareLoopback,   0x00010001, 0
+HKR, , NumberOfNetworkInterfaces, 0x00010001, 17
+
+[SocratesNet.CopyFiles]
+SocratesNet.sys,,,2
+
+[SocratesNet.ndi.Services]
+AddService = SocratesNet, 2, SocratesNet.Service
+
+[SocratesNet.Service]
+DisplayName    = %ServiceDesc%
+ServiceType    = 1             ; SERVICE_KERNEL_DRIVER
+StartType      = 3             ; SERVICE_DEMAND_START
+ErrorControl   = 1             ; SERVICE_ERROR_NORMAL
+ServiceBinary  = %13%\SocratesNet.sys
+LoadOrderGroup = NDIS
+
+[SocratesNet.ndi.Wdf]
+KmdfService = SocratesNet, SocratesNet_wdfsect
+
+[SocratesNet_wdfsect]
+KmdfLibraryVersion = 1.33
+
+[Strings]
+ManufacturerName = "SocratesWoA"
+DeviceDesc       = "Socrates 5G Cellular Adapter"
+ServiceDesc      = "Redmi K60 Pro 5G MBBCx Mobile Broadband Driver"
+DiskName         = "Socrates 5G Driver Disk"

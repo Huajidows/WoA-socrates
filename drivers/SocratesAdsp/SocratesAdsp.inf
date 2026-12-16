@@ -1,0 +1,46 @@
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider    = %ProviderName%
+DriverVer   = 12/09/2026,1.2.0.0
+CatalogFile = SocratesAdsp.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%
+
+[SourceDisksFiles]
+SocratesAdsp.sys = 1
+
+[Manufacturer]
+%ManufacturerName% = Models,NTARM64
+
+[Models.NTARM64]
+%DeviceName% = SocratesAdsp_Inst, ACPI\SHNG0002
+
+[SocratesAdsp_Inst.NT]
+CopyFiles = SocratesAdsp_Copy
+
+[SocratesAdsp_Copy]
+SocratesAdsp.sys
+
+[SocratesAdsp_Inst.NT.Services]
+AddService = SocratesAdsp, 0x00000002, SocratesAdsp_Service
+
+[SocratesAdsp_Service]
+DisplayName    = %ServiceDesc%
+ServiceType    = 1
+StartType      = 3
+ErrorControl   = 1
+ServiceBinary  = %13%\SocratesAdsp.sys
+
+[Strings]
+ProviderName     = "Socrates"
+ManufacturerName = "Qualcomm / Redmi K60 Pro"
+DiskName         = "Socrates SM8550 ADSP PIL & Battmgr Driver Disk"
+DeviceName       = "Redmi K60 Pro SM8550 ADSP PIL & PMIC GLink Controller"
+ServiceDesc      = "Socrates SM8550 ADSP PIL, QRTR ServLoc, UCSI & Battmgr Bridge"

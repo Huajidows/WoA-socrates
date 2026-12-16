@@ -1,0 +1,43 @@
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = USB
+ClassGuid   = {36fc9e60-c465-11cf-8056-444553540000}
+Provider    = %ManufacturerName%
+DriverVer   = 12/08/2026,2.2.6.0
+CatalogFile = QcomUsb.cat
+PnpLockdown = 1
+
+[SourceDisksNames]
+1 = %ManufacturerName%
+
+[SourceDisksFiles]
+QcomUsb.sys = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[Manufacturer]
+%ManufacturerName% = Standard,NTARM64
+
+[Standard.NTARM64]
+%DeviceDesc% = QcomUsb_Inst, ACPI\SHNG0006
+
+[QcomUsb_Inst.NT]
+CopyFiles = QcomUsb_Copy
+
+[QcomUsb_Copy]
+QcomUsb.sys
+
+[QcomUsb_Inst.NT.Services]
+AddService = QcomUsb, 0x00000002, QcomUsb_Service
+
+[QcomUsb_Service]
+DisplayName    = %DeviceDesc%
+ServiceType    = 1
+StartType      = 3
+ErrorControl   = 1
+ServiceBinary  = %13%\QcomUsb.sys
+
+[Strings]
+ManufacturerName = "Socrates"
+DeviceDesc       = "Qualcomm SM8550 DWC3 USB-C OTG Companion (K60 Pro)"
