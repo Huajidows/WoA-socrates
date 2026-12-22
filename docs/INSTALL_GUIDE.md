@@ -14,7 +14,7 @@
    - Windows 10/11 电脑（管理员 PowerShell）；
    - `adb` 与 `fastboot`（Android Platform-Tools，已加入 PATH）；
    - Python 3.10+；
-   - 下载本仓库最新 GitHub Release 中的 `WoA-socrates-v1.0.0-arm64.zip` 并解压至工作目录（下文记为 `D:\WoA-socrates\`）。
+   - 下载本仓库 `v1.0.0` 完整驱动包 `WoA-socrates-v1.0.0-arm64.zip` 并解压至工作目录（下文记为 `D:\WoA-socrates\`），同时从 **`v1.0.1`** 单独下载修复版 [`UEFI-socrates-v0.7-safe8g-windows.img`](https://github.com/Huajidows/WoA-socrates/releases/download/v1.0.1/UEFI-socrates-v0.7-safe8g-windows.img)（以及双启动所需的 [`SILICIUM_UEFI_socrates_v07_safe8g_dualboot.fd`](https://github.com/Huajidows/WoA-socrates/releases/download/v1.0.1/SILICIUM_UEFI_socrates_v07_safe8g_dualboot.fd) 与 [`BootShim.Dualboot.bin`](https://github.com/Huajidows/WoA-socrates/releases/download/v1.0.1/BootShim.Dualboot.bin)）放入 `D:\WoA-socrates\uefi\`。
 
 ---
 
@@ -220,7 +220,7 @@ Copy-Item -Recurse -Force D:\WoA-socrates W:\WoA-socrates
 ### 1. 临时引导进入 Windows（推荐，不覆盖安卓 boot）
 手机重启进入 Fastboot（`adb reboot bootloader`），在电脑运行：
 ```bash
-fastboot boot D:\WoA-socrates\uefi\UEFI-socrates-v0.6-windows.img
+fastboot boot D:\WoA-socrates\uefi\UEFI-socrates-v0.7-safe8g-windows.img
 ```
 首次开机进入 Windows 11 OOBE 完成基础设置（若未联网可在 OOBE 界面按 `Shift+F10` 输入 `OOBE\BYPASSNRO` 跳过联网账号）。
 
@@ -237,7 +237,7 @@ Set-ExecutionPolicy Bypass -Scope Process -Force
 3. 按顺序安装 GPU（Adreno 740）、触摸、ADSP、音频、电源电池、传感器、性能调度、USB、蓝牙、按键驱动；
 4. 部署 `SocratesModem.sys`（配置为 `AUTO_START`）并安装 `SocratesNet`（MBBCx 1.0 + MBIMEx 2.0 5G 蜂窝网卡）。
 
-完成后**重启手机**，再次执行 `fastboot boot UEFI-socrates-v0.6-windows.img` 冷启进入 Windows 11 即可启用全部硬件。
+完成后**重启手机**，再次执行 `fastboot boot UEFI-socrates-v0.7-safe8g-windows.img` 冷启进入 Windows 11 即可启用全部硬件。
 
 ---
 
@@ -270,18 +270,18 @@ pnputil /add-driver .\QcomWcn7850Wifi\qcwlanhmt8380.inf /install
 
 ### 3. 双启动菜单镜像合成制作（保留你自己的 Root / KernelSU / Magisk）
 
-本仓库提供无损、可逆的单槽双启动合成工具 [tools/patch_socrates_dualboot.py](../tools/patch_socrates_dualboot.py)，可将**任意原厂 / KernelSU / Magisk 修补过的 Android `boot_a.img`** 与 512 字节 `BootShim.Dualboot.bin`（PMK8550 SDAM2 `SHKY` 邮箱）及 3 MiB `SILICIUM_UEFI_socrates_v06_dualboot.fd` 合成为带开机菜单的 `boot_a_socrates_dualboot.img`：
+本仓库提供无损、可逆的单槽双启动合成工具 [tools/patch_socrates_dualboot.py](../tools/patch_socrates_dualboot.py)，可将**任意原厂 / KernelSU / Magisk 修补过的 Android `boot_a.img`** 与 512 字节 `BootShim.Dualboot.bin`（PMK8550 SDAM2 `SHKY` 邮箱）及 3 MiB `SILICIUM_UEFI_socrates_v07_safe8g_dualboot.fd`（修复 8G/12G 静态兜底越界）合成为带开机菜单的 `boot_a_socrates_dualboot.img`：
 
 1. **提取你当前正在使用的 `boot_a.img`**（Android Root 下执行）：
    ```bash
    adb shell "su -c 'cat /dev/block/by-name/boot_a'" > boot_a_mine.img
    ```
-2. **在电脑上合成双启动镜像**（Release 压缩包的 `uefi/` 目录已包含 `BootShim.Dualboot.bin` 与 `SILICIUM_UEFI_socrates_v06_dualboot.fd`）：
+2. **在电脑上合成双启动镜像**（请使用 `v1.0.1` Release 中的 `BootShim.Dualboot.bin` 与修复版 `SILICIUM_UEFI_socrates_v07_safe8g_dualboot.fd`）：
    ```bash
    python tools/patch_socrates_dualboot.py \
      --orig boot_a_mine.img \
      --shim uefi/BootShim.Dualboot.bin \
-     --fd   uefi/SILICIUM_UEFI_socrates_v06_dualboot.fd \
+     --fd   uefi/SILICIUM_UEFI_socrates_v07_safe8g_dualboot.fd \
      --out  boot_a_socrates_dualboot.img
    ```
    *(注：脚本自带头校验，要求输入为 SM8550 Android Boot Image v4 且内核为未压缩 ARM64 `Image`；如需还原，可运行 `python tools/patch_socrates_dualboot.py --unpatch ...` 无损恢复原 `boot_a.img`。)*

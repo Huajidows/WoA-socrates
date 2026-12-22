@@ -16,7 +16,7 @@
 
 | 子系统 | 驱动 / 组件 | 状态 | 实机验证备注 |
 | :--- | :--- | :---: | :--- |
-| **UEFI / ACPI** | `UEFI-socrates-v0.6-windows.img` / `SSDT_Socrates.asl` | ✅ 可用 | 独立冷启 Windows，支持与 Android 无缝切换 |
+| **UEFI / ACPI** | `UEFI-socrates-v0.7-safe8g-windows.img` / `SSDT_Socrates.asl` | ✅ 可用 | 独立冷启 Windows，8G 安全兜底兼容 8G/12G/16G（动态 FDT 满血识别），支持与 Android 无缝切换 |
 | **GPU / 显示** | `Adreno740` (D3D11/D3D12/GL/Vulkan) | ✅ 可用 | 120Hz OLED、硬件加速、高帧率串流与节点遥测调度修复 |
 | **5G 蜂窝基带** | `SocratesModem.sys` + `SocratesNet.sys` (MBBCx 1.0) | ✅ 可用 | 原生 Windows 11 **5G** 图标、5G NR SA/LTE、双卡切换（SIM 1 ↔ SIM 2）、热插拔检测、IPA v5.5 零拷贝通道、100% 内存 RMTFS/TFTP（**零 UFS NV 写入**） |
 | **触摸屏** | `GoodixBerlinTouch.sys` | ✅ 可用 | SPI Goodix Berlin 多点触控 |
@@ -73,15 +73,16 @@ python tools/Extract-SocratesFirmware.py --out ./socrates_fw_extracted
 将生成的 `socrates_modem/` 和 `socrates_adsp/` 目录拷贝至手机 Windows 的 `C:\Windows\System32\drivers\`。
 
 ### 3. 一键安装驱动包（在手机 Windows 11 管理员 PowerShell 运行）
-解压 GitHub Release 中的 `WoA-socrates-v1.0.0-arm64.zip`，进入目录执行：
+解压 GitHub Release `v1.0.0` 中的 `WoA-socrates-v1.0.0-arm64.zip`（驱动包无改动），进入目录执行：
 ```powershell
 Set-ExecutionPolicy Bypass -Scope Process -Force
 .\Install-SocratesDrivers.ps1
 ```
-安装完成后重启，再次通过 Fastboot 临时引导 `UEFI-socrates-v0.6-windows.img`：
+安装完成后重启，从 Release **`v1.0.1`** 单独下载修复版 [`UEFI-socrates-v0.7-safe8g-windows.img`](https://github.com/Huajidows/WoA-socrates/releases/download/v1.0.1/UEFI-socrates-v0.7-safe8g-windows.img)（修复 8G/12G 静态兜底越界），通过 Fastboot 临时引导：
 ```bash
-fastboot boot UEFI-socrates-v0.6-windows.img
+fastboot boot UEFI-socrates-v0.7-safe8g-windows.img
 ```
+*(双启动用户请下载 `v1.0.1` 中的 [`SILICIUM_UEFI_socrates_v07_safe8g_dualboot.fd`](https://github.com/Huajidows/WoA-socrates/releases/download/v1.0.1/SILICIUM_UEFI_socrates_v07_safe8g_dualboot.fd) 与 [`BootShim.Dualboot.bin`](https://github.com/Huajidows/WoA-socrates/releases/download/v1.0.1/BootShim.Dualboot.bin)，配合 `tools/patch_socrates_dualboot.py` 用本机 `boot_a.img` 无损合成。)*
 
 ### 4. 双卡切换（SIM 1 ↔ SIM 2）
 - 可直接在 Windows 11 **「设置 → 网络和 Internet → 蜂窝网络」** 顶部切换 SIM 卡；

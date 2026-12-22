@@ -99,4 +99,4 @@ if (-not $SkipModem) {
 }
 
 Write-Host ""
-Write-Host "=== Installation Complete! Please reboot and boot via UEFI-socrates-v0.6-windows.img ===" -ForegroundColor Cyan
+Write-Host "=== Installation Complete! Please reboot and boot via UEFI-socrates-v0.7-safe8g-windows.img ===" -ForegroundColor Cyan
