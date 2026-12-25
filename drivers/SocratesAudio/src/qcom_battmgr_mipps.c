@@ -402,17 +402,49 @@ void bm_reactor_set_fg_init_delay(BM_CLIENT *cli, uint32_t delay_ms) {
     cli->fg_init_delay_ms = (uint64_t)delay_ms;
 }
 
+static uint32_t bm_smart_chg_effective_pct(const BM_CLIENT *cli) {
+    if (cli->force_bypass) return 5U; /* Full-SOC bypass down to 5% safety floor */
+    return (uint32_t)cli->charge_limit_pct;
+}
+
 static uint32_t bm_smart_chg_encode_write(const BM_CLIENT *cli, int8_t wanted) {
     if (wanted == 1) {
+        uint32_t eff_pct = bm_smart_chg_effective_pct(cli);
         uint32_t mask = (cli->smart_chg_mode == 2U) ? XM_SMART_CHG_GLOBAL_ENABLE
                                                     : XM_SMART_CHG_NAV_ENABLE;
-        return ((uint32_t)cli->charge_limit_pct << 16) | mask;
+        return (eff_pct << 16) | mask;
     }
     if (cli->smart_chg_clear_stage >= 2U) {
         return 0U;
     }
     return (cli->smart_chg_mode == 2U) ? XM_SMART_CHG_GLOBAL_DISABLE
                                        : XM_SMART_CHG_NAV_DISABLE;
+}
+
+static void bm_smart_chg_sync_wanted(BM_CLIENT *cli) {
+    uint32_t eff_pct = bm_smart_chg_effective_pct(cli);
+    cli->smart_chg_faulted = 0U;
+    cli->smart_chg_tries = 0U;
+    if (eff_pct == 0U) {
+        if (cli->smart_chg_active || cli->smart_chg_applied_pct != 0U ||
+            cli->smart_chg_in_flight == 1 || (cli->smart_chg_valid && cli->smart_chg_raw != 0U)) {
+            cli->smart_chg_wanted         = 0;
+            cli->smart_chg_clear_stage    = 1U;
+            cli->smart_chg_verify_pending = 0U;
+            cli->refresh_requested        = 1;
+        } else {
+            cli->smart_chg_wanted         = -1;
+            cli->smart_chg_clear_stage    = 0U;
+            cli->smart_chg_mode           = 0U;
+            cli->smart_chg_verify_pending = 0U;
+        }
+    } else {
+        if (cli->smart_chg_mode == 0U) cli->smart_chg_mode = 1U; /* try NAV first, auto-fallback to GLOBAL */
+        cli->smart_chg_clear_stage    = 0U;
+        cli->smart_chg_wanted         = 1;
+        cli->smart_chg_verify_pending = 0U;
+        cli->refresh_requested        = 1;
+    }
 }
 
 void bm_reactor_set_charge_limit(BM_CLIENT *cli, uint32_t limit_pct) {
@@ -425,33 +457,67 @@ void bm_reactor_set_charge_limit(BM_CLIENT *cli, uint32_t limit_pct) {
         return;
     }
     cli->charge_limit_pct = (uint8_t)limit_pct;
-    cli->smart_chg_faulted = 0U;
-    cli->smart_chg_tries = 0U;
-    if (limit_pct == 0U) {
-        if (cli->smart_chg_active || cli->smart_chg_applied_pct != 0U ||
-            cli->smart_chg_in_flight == 1 || (cli->smart_chg_valid && cli->smart_chg_raw != 0U)) {
-            cli->smart_chg_wanted      = 0;
-            cli->smart_chg_clear_stage = 1U;
-            cli->smart_chg_verify_pending = 0U;
-            cli->refresh_requested     = 1;
-        } else {
-            cli->smart_chg_wanted      = -1;
-            cli->smart_chg_clear_stage = 0U;
-            cli->smart_chg_mode        = 0U;
-            cli->smart_chg_verify_pending = 0U;
-        }
-    } else {
-        if (cli->smart_chg_mode == 0U) cli->smart_chg_mode = 1U; /* try NAV first */
-        cli->smart_chg_clear_stage = 0U;
-        cli->smart_chg_wanted      = 1;
-        cli->smart_chg_verify_pending = 0U;
-        cli->refresh_requested     = 1;
+    if (!cli->force_bypass) {
+        bm_smart_chg_sync_wanted(cli);
     }
 }
 
-void bm_reactor_set_freepps(BM_CLIENT *cli, int enable) {
+void bm_reactor_set_force_bypass(BM_CLIENT *cli, int enable) {
     if (!cli) return;
-    cli->freepps_enable = enable ? 1 : 0;
+    uint8_t want = enable ? 1U : 0U;
+    if (want == cli->force_bypass && !cli->smart_chg_faulted) {
+        return;
+    }
+    cli->force_bypass = want;
+    bm_smart_chg_sync_wanted(cli);
+}
+
+void bm_reactor_set_freepps(BM_CLIENT *cli, int enable) {
+    bm_reactor_set_freepps_ex(cli, enable, 0ULL);
+}
+
+void bm_reactor_set_freepps_ex(BM_CLIENT *cli, int enable, uint64_t now_ms) {
+    if (!cli) return;
+    int want = enable ? 1 : 0;
+    int prev = cli->freepps_enable;
+    cli->freepps_enable = want;
+    if (!cli->started || prev == want) {
+        return;
+    }
+    if (!want) {
+        /* Hot-disable FreePPS safely: if currently unlocked by FreePPS (NOT genuine Xiaomi
+         * HMAC-verified adapter), revert XM_BATT_PD_VERIFED back to 0 without cutting VBUS. */
+        if (cli->freepps_unlocked) {
+            cli->freepps_unlocked  = 0;
+            cli->freepps_reasserts = 0U;
+            cli->mipps_pd_auth     = 0;
+            if (cli->work_snap.UsbOnline != 0U) {
+                if (cli->auth_state == AUTH_ST_IDLE) {
+                    cli->auth_active_gen = cli->attach_gen;
+                    cli->auth_state      = AUTH_ST_SET_PD_VERIFIED;
+                    cli->auth_next_ms    = now_ms;
+                    cli->freepps_pending_relock = 0;
+                } else {
+                    cli->freepps_pending_relock = 1;
+                }
+            }
+            bm_log(cli, "[FREEPPS] hot-disabled -> reverting XM_BATT_PD_VERIFED=0 safely\r\n");
+        }
+    } else {
+        cli->freepps_pending_relock = 0;
+        if (cli->work_snap.UsbOnline != 0U && cli->work_snap.PdVerified == 0U &&
+            cli->auth_state == AUTH_ST_IDLE) {
+            int is_pd_pps = ((cli->work_snap.RealType >= WINSHENG_USB_TYPE_PD &&
+                              cli->work_snap.RealType <= WINSHENG_USB_TYPE_PD_PPS) ||
+                             cli->ucsi_power_op_mode == UCSI_PWR_OPMODE_PD);
+            if (is_pd_pps) {
+                /* Re-run adapter check cleanly so genuine Xiaomi adapters still auth natively */
+                cli->auth_done_for_gen = 0U;
+                cli->auth_next_ms      = now_ms;
+                bm_log(cli, "[FREEPPS] hot-enabled -> scheduling PD/PPS re-evaluation\r\n");
+            }
+        }
+    }
 }
 
 static int bm_try_freepps_unlock(BM_CLIENT *cli, uint64_t now_ms, const char *reason) {
@@ -1348,9 +1414,9 @@ static const BM_REFRESH_ITEM kRefreshItems[] = {
     /* Core battery telemetry */
     { BATTMGR_BAT_PROPERTY_GET, XM_WIRE_BATT_STATUS,            BM_TIER_FAST },
     { BATTMGR_BAT_PROPERTY_GET, XM_WIRE_BATT_PRESENT,           BM_TIER_FAST },
-#if !(SOCRATES_ADSP_ONLY || SOCRATES_AUDIO)
     { BATTMGR_XM_PROPERTY_GET,  XM_BATT_FG1_RM,                 BM_TIER_FAST },
     { BATTMGR_XM_PROPERTY_GET,  XM_BATT_FG1_FCC,                BM_TIER_FAST },
+#if !(SOCRATES_ADSP_ONLY || SOCRATES_AUDIO)
     { BATTMGR_XM_PROPERTY_GET,  XM_BATT_FG2_RM,                 BM_TIER_FAST },
     { BATTMGR_XM_PROPERTY_GET,  XM_BATT_FG2_FCC,                BM_TIER_FAST },
 #endif
@@ -1460,7 +1526,12 @@ static void bm_refresh_apply_prop(BM_CLIENT *cli, uint32_t opcode, uint32_t prop
             break;
         }
         case XM_WIRE_BATT_TTE_AVG:
+#if (SOCRATES_ADSP_ONLY || SOCRATES_AUDIO)
+            /* socrates ADSP reports TTE_AVG in minutes */
+            cur->TimeToEmptySec = (v > 0U && v < 100U * 60U) ? (v * 60U) : 0U;
+#else
             cur->TimeToEmptySec = (v > 0U && v < 100U * 3600U) ? v : 0U;
+#endif
             cur->ValidMask |= WINSHENG_BM_VALID_TIME;
             break;
         case XM_WIRE_BATT_TTF_AVG:
@@ -1675,10 +1746,11 @@ static void bm_smart_chg_on_cycle_done(BM_CLIENT *cli) {
     if (cli->smart_chg_verify_pending == 1U && cli->smart_chg_valid) {
         cli->smart_chg_verify_pending = 0U;
         uint32_t rb = cli->smart_chg_raw;
-        if (cli->charge_limit_pct != 0U && !cli->smart_chg_faulted) {
+        uint32_t eff_pct = bm_smart_chg_effective_pct(cli);
+        if (eff_pct != 0U && !cli->smart_chg_faulted) {
             if (rb != 0U) {
                 cli->smart_chg_active      = 1U;
-                cli->smart_chg_applied_pct = cli->charge_limit_pct;
+                cli->smart_chg_applied_pct = (uint8_t)eff_pct;
                 cli->smart_chg_wanted      = -1;
                 cli->smart_chg_tries       = 0U;
             } else if (cli->smart_chg_mode == 1U) {
@@ -1724,9 +1796,9 @@ static void bm_smart_chg_on_cycle_done(BM_CLIENT *cli) {
         return;
     }
 
-    /* Steady-state check: if user enabled opt-in limit and ADSP reset 0x70 to 0 while online,
+    /* Steady-state check: if user enabled opt-in limit or ForceBypass and ADSP reset 0x70 to 0 while online,
      * re-apply once (never clears 0x70 across unplug/replug -> zero oscillation). */
-    if (cli->charge_limit_pct != 0U && !cli->smart_chg_faulted &&
+    if (bm_smart_chg_effective_pct(cli) != 0U && !cli->smart_chg_faulted &&
         cli->smart_chg_wanted < 0 && cli->smart_chg_in_flight < 0 &&
         cli->work_snap.UsbOnline != 0U && cli->smart_chg_valid && cli->smart_chg_raw == 0U) {
         if (cli->smart_chg_mode == 0U) cli->smart_chg_mode = 1U;
@@ -1744,6 +1816,18 @@ static void bm_refresh_finish(BM_CLIENT *cli, WINSHENG_BATTMGR_SNAPSHOT *out_sna
     if (cli->ops.pen_sample) cli->ops.pen_sample(cli->pen_valid, cli->pen_raw);
 
     if (cli->refresh_got_any) {
+#if (SOCRATES_ADSP_ONLY || SOCRATES_AUDIO)
+        if ((cli->refresh_fg_mask & 0x03U) == 0x03U && cli->refresh_fg1_fcc > 0U) {
+            cur->Fg1RmMah  = cli->refresh_fg1_rm;
+            cur->Fg1FccMah = cli->refresh_fg1_fcc;
+            cur->Fg2RmMah  = 0U;
+            cur->Fg2FccMah = 0U;
+            cur->Percent   = bm_compute_dual_fg_percent(cli->refresh_fg1_rm, cli->refresh_fg1_fcc,
+                                                        0U, 0U,
+                                                        cli->refresh_cap_x100, 1);
+            cur->ValidMask |= (WINSHENG_BM_VALID_SOC | WINSHENG_BM_VALID_FG12);
+        } else
+#endif
         if ((cli->refresh_fg_mask == 0x0FU) &&
             ((uint64_t)cli->refresh_fg1_fcc + (uint64_t)cli->refresh_fg2_fcc) > 0ULL) {
             cur->Fg1RmMah  = cli->refresh_fg1_rm;
@@ -1770,14 +1854,23 @@ static void bm_refresh_finish(BM_CLIENT *cli, WINSHENG_BATTMGR_SNAPSHOT *out_sna
         /* Apply UniXNU-sheng#147 non-PD wattage sanity (avoid stale 33W on 5V USB ports) */
         cur->PowerMaxW = bm_compute_adapter_watts(cur, cli->raw_power_max_w);
 
+        /* Low-battery safety protection: auto-exit ForceBypass if SOC <= 5% to prevent brownout */
+        if (cli->force_bypass && (cur->ValidMask & WINSHENG_BM_VALID_SOC) && cur->Percent <= 5U) {
+            bm_log(cli, "[SMART_CHG] SOC <= 5% safety floor -> auto-exiting ForceBypass\r\n");
+            bm_reactor_set_force_bypass(cli, 0);
+        }
+
         /* Verify / maintain opt-in SM8550 smart_chg (0x70) bypass */
         bm_smart_chg_on_cycle_done(cli);
-        if (cli->smart_chg_active && cur->UsbOnline != 0U &&
-            cli->charge_limit_pct != 0U && cur->Percent >= cli->charge_limit_pct &&
-            (!(cur->ValidMask & WINSHENG_BM_VALID_CURR) || cur->CurrentMa <= 150)) {
-            cur->ChargeInhibited = 1U;
-        } else {
-            cur->ChargeInhibited = 0U;
+        {
+            uint32_t eff_lim = bm_smart_chg_effective_pct(cli);
+            if (cli->smart_chg_active && cur->UsbOnline != 0U &&
+                eff_lim != 0U && cur->Percent >= eff_lim &&
+                (!(cur->ValidMask & WINSHENG_BM_VALID_CURR) || cur->CurrentMa <= 150)) {
+                cur->ChargeInhibited = 1U;
+            } else {
+                cur->ChargeInhibited = 0U;
+            }
         }
 
         /* Track USB online transitions when UCSI isn't driving attach_gen */
@@ -2321,7 +2414,15 @@ static int bm_auth_should_start_mipps(const BM_CLIENT *cli, uint64_t now_ms) {
  * Returns 1 if it emitted a BATTMGR request (so scheduler yields), else 0. */
 static int bm_auth_tick(BM_CLIENT *cli, uint64_t now_ms, uint32_t *wait_ms) {
     if (cli->auth_state == AUTH_ST_IDLE) {
-        if (cli->freepps_enable && cli->freepps_unlocked &&
+        if (cli->freepps_pending_relock) {
+            cli->freepps_pending_relock = 0;
+            if (!cli->freepps_enable && cli->work_snap.UsbOnline != 0U) {
+                cli->auth_active_gen = cli->attach_gen;
+                cli->mipps_pd_auth   = 0;
+                cli->auth_state      = AUTH_ST_SET_PD_VERIFIED;
+                cli->auth_next_ms    = now_ms;
+            }
+        } else if (cli->freepps_enable && cli->freepps_unlocked &&
             cli->auth_done_for_gen == cli->attach_gen &&
             cli->work_snap.UsbOnline != 0U && cli->work_snap.PdVerified == 0U &&
             cli->freepps_reasserts < 8U && now_ms >= cli->freepps_next_reassert_ms &&

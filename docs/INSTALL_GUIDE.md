@@ -14,7 +14,7 @@
    - Windows 10/11 电脑（管理员 PowerShell）；
    - `adb` 与 `fastboot`（Android Platform-Tools，已加入 PATH）；
    - Python 3.10+；
-   - 下载本仓库 `v1.0.0` 完整驱动包 `WoA-socrates-v1.0.0-arm64.zip` 并解压至工作目录（下文记为 `D:\WoA-socrates\`），同时从 **`v1.0.1`** 单独下载修复版 [`UEFI-socrates-v0.7-safe8g-windows.img`](https://github.com/Huajidows/WoA-socrates/releases/download/v1.0.1/UEFI-socrates-v0.7-safe8g-windows.img)（以及双启动所需的 [`SILICIUM_UEFI_socrates_v07_safe8g_dualboot.fd`](https://github.com/Huajidows/WoA-socrates/releases/download/v1.0.1/SILICIUM_UEFI_socrates_v07_safe8g_dualboot.fd) 与 [`BootShim.Dualboot.bin`](https://github.com/Huajidows/WoA-socrates/releases/download/v1.0.1/BootShim.Dualboot.bin)）放入 `D:\WoA-socrates\uefi\`。
+   - 下载本仓库最新 **`v1.1.0`** 完整整合包 `WoA-socrates-v1.1.0-arm64.zip` 并解压至工作目录（下文记为 `D:\WoA-socrates\`；已一站式内置全套最新驱动、四摄原生相机以及修复 8G/12G 静态兜底越界的 `uefi\UEFI-socrates-v0.7-safe8g-windows.img` / `SILICIUM_UEFI_socrates_v07_safe8g_dualboot.fd` / `BootShim.Dualboot.bin`）。
 
 ---
 
@@ -235,7 +235,8 @@ Set-ExecutionPolicy Bypass -Scope Process -Force
 1. 校验并开启 `testsigning`；
 2. 导入测试签名公钥证书至 `Root` 与 `TrustedPublisher`；
 3. 按顺序安装 GPU（Adreno 740）、触摸、ADSP、音频、电源电池、传感器、性能调度、USB、蓝牙、按键驱动；
-4. 部署 `SocratesModem.sys`（配置为 `AUTO_START`）并安装 `SocratesNet`（MBBCx 1.0 + MBIMEx 2.0 5G 蜂窝网卡）。
+4. 部署 `SocratesModem.sys`（配置为 `AUTO_START`）并安装 `SocratesNet`（MBBCx 1.0 + MBIMEx 2.0 5G 蜂窝网卡）；
+5. 部署原生四摄驱动到 `C:\K60CamHal\`（`K60CamHal.sys` 设为 `AUTO_START`）并持久化注册全部 4 颗 Windows 11 虚拟相机（后置 `90°`、前置 `0°`）。
 
 完成后**重启手机**，再次执行 `fastboot boot UEFI-socrates-v0.7-safe8g-windows.img` 冷启进入 Windows 11 即可启用全部硬件。
 
@@ -243,9 +244,9 @@ Set-ExecutionPolicy Bypass -Scope Process -Force
 
 ## 七、功能验证与常用操作
 
-### 1. 5G 蜂窝与双卡验证
+### 1. 5G 蜂窝、双卡与四摄相机验证
 ```powershell
-# 查看基带注网、频段、RSRP/SNR 状态
+# 查看基带注网、频段、RSRP/SNR 与双槽脱敏运营商状态
 socrates_modem_ctl.exe status
 
 # 查看 Windows 原生双卡槽状态与 5G 制式
@@ -255,6 +256,9 @@ netsh mbn show connection interface=*
 # 切换 SIM 1 / SIM 2（也可直接在 设置 -> 网络和 Internet -> 蜂窝网络 切换）
 C:\WoA-socrates\tools\Switch-CellularSim.ps1 -Slot 1
 C:\WoA-socrates\tools\Switch-CellularSim.ps1 -Slot 2
+
+# 验证原生四摄（DMA slots=3、四摄枚举、_PLD 方向持久化与 10/10 扩展控制）
+C:\WoA-socrates\tools\Verify-K60Camera.ps1
 ```
 
 ### 2. Wi-Fi 7 (`WCN7850` / `PCI\VEN_17CB&DEV_1107`) 驱动来源与安装
@@ -276,7 +280,7 @@ pnputil /add-driver .\QcomWcn7850Wifi\qcwlanhmt8380.inf /install
    ```bash
    adb shell "su -c 'cat /dev/block/by-name/boot_a'" > boot_a_mine.img
    ```
-2. **在电脑上合成双启动镜像**（请使用 `v1.0.1` Release 中的 `BootShim.Dualboot.bin` 与修复版 `SILICIUM_UEFI_socrates_v07_safe8g_dualboot.fd`）：
+2. **在电脑上合成双启动镜像**（使用 `v1.1.0` 包内 `uefi\BootShim.Dualboot.bin` 与修复版 `uefi\SILICIUM_UEFI_socrates_v07_safe8g_dualboot.fd`）：
    ```bash
    python tools/patch_socrates_dualboot.py \
      --orig boot_a_mine.img \

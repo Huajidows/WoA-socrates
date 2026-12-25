@@ -21,8 +21,7 @@
 
 ### 二、参考资料与资产位置
 - 仓库地址：`https://github.com/Huajidows/WoA-socrates`（或我本地已克隆的 `WoA-socrates` 目录）
-- 最新完整驱动包：`WoA-socrates-v1.0.0-arm64.zip`（含 `Install-SocratesDrivers.ps1`、全套测试签名驱动与公钥证书）
-- 最新 UEFI / 双启动镜像（`v1.0.1`，已修复 8G/12G 静态兜底越界）：`UEFI-socrates-v0.7-safe8g-windows.img`、`SILICIUM_UEFI_socrates_v07_safe8g_dualboot.fd`、`BootShim.Dualboot.bin`
+- 最新完整整合包：`WoA-socrates-v1.1.0-arm64.zip`（一站式包含 `Install-SocratesDrivers.ps1`、全套最新测试签名驱动、原生四摄驱动、公钥证书以及修复 8G/12G 静态兜底越界的 `UEFI-socrates-v0.7-safe8g-windows.img` / `SILICIUM_UEFI_socrates_v07_safe8g_dualboot.fd` / `BootShim.Dualboot.bin`）
 - Wi-Fi 7 驱动（可选单独拉取）：Qualcomm `qcwlanhmt8380` `1.0.4458.2600`（WHQL 签名，来源：[SharkyWoA/UEFI-sheng Releases](https://github.com/SharkyWoA/UEFI-sheng/releases) `QcomWcn7850Wifi` 目录，或 Microsoft Update Catalog；开源替代：[UniXNU/Ath12kWifi](https://github.com/UniXNU/Ath12kWifi)）
 - 安装手册：`docs/INSTALL_GUIDE.md`
 
@@ -63,14 +62,15 @@
 - 先通过 `adb -s <SERIAL> reboot bootloader` → `fastboot -s <SERIAL> boot uefi/UEFI-socrates-v0.7-safe8g-windows.img` 临时引导进入 Windows 11；
 - 待我完成 OOBE 并连上局域网（或提供 WinRM/SSH 入口）后，在手机 Windows 上以管理员身份执行：
   1. `diskpart` 扩展 `C:` 卷至整个 `win11` 分区；
-  2. 运行 `C:\WoA-socrates\Install-SocratesDrivers.ps1` 导入测试公钥证书并注册 `SocratesModem`（`AUTO_START`）与 `SocratesNet`；
+  2. 运行 `C:\WoA-socrates\Install-SocratesDrivers.ps1` 导入测试公钥证书、注册 `SocratesModem`（`AUTO_START`）与 `SocratesNet`，并部署 `K60CamHal`（`AUTO_START`）及 4 颗原生虚拟相机（`register 90 0`）；
 - 若我需要开机双启动菜单（保留我的原厂/KernelSU/Magisk Root）：
   1. 使用 `python tools/patch_socrates_dualboot.py --orig backup_socrates/boot_a_orig.img --shim uefi/BootShim.Dualboot.bin --fd uefi/SILICIUM_UEFI_socrates_v07_safe8g_dualboot.fd --out boot_a_socrates_dualboot.img` 合成双启动镜像；
   2. 先 `fastboot -s <SERIAL> boot boot_a_socrates_dualboot.img` 临时验证菜单可进双系统，经我确认后再 `fastboot -s <SERIAL> flash boot_a boot_a_socrates_dualboot.img`；
 - 若我后续要求**彻底还原原厂单系统安卓**（需我再次确认）：刷回 `backup_socrates/boot_a_orig.img` 与 `backup_socrates/gpt_both0_stock.bin`，并执行 `fastboot format:f2fs userdata` 恢复满容量安卓。
 
-#### 阶段 6：全硬件与 5G 双卡实机验收
+#### 阶段 6：全硬件、5G 双卡与四摄实机验收
 - 核验设备管理器无关键感叹号（GPU / 触摸 / 音频 / 传感器 / 电源 / 性能调度 / `SocratesNet`）；
+- 运行 `C:\K60CamHal\k60camhal_cli.exe status` 与 `C:\K60CamHal\k60cam_reg.exe list`（确认 `slots=3 smmu=0x00000000 drop=0` 且 4 颗原生相机已注册）；
 - 运行 `socrates_modem_ctl.exe status`、`netsh mbn show slotstatus interface=*`、`netsh mbn show connection interface=*`，核验：
   - `SocratesModem` 处于 `STATE: 2 (REGISTERED)` 且 `fail=0`；
   - Windows 原生识别 2 个 SIM 卡槽及 `5G` / `LTE` 数据类；

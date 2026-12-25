@@ -479,6 +479,7 @@ typedef struct _BM_CLIENT {
 
     /* Opt-in SM8550 XM_PROP_SMART_CHG (0x70) bypass state machine (default 0 = disabled, zero writes) */
     uint8_t   charge_limit_pct;
+    uint8_t   force_bypass;              /* 1 = immediate full-SOC bypass (>5%), never persisted */
     int8_t    smart_chg_wanted;          /* -1=none, 0=disable, 1=enable */
     int8_t    smart_chg_in_flight;       /* -1=none, 0=disable, 1=enable */
     uint32_t  smart_chg_in_flight_val;
@@ -514,6 +515,7 @@ typedef struct _BM_CLIENT {
     int       mipps_rev_ok;
     int       freepps_enable;
     int       freepps_unlocked;
+    int       freepps_pending_relock;
     uint32_t  freepps_reasserts;
     uint64_t  freepps_next_reassert_ms;
     uint32_t  last_mipps_pdo2;
@@ -545,7 +547,9 @@ void bm_reactor_set_fixed_seed(BM_CLIENT *cli, int fixed_seed_index);
 void bm_reactor_set_ucsi_delay(BM_CLIENT *cli, uint32_t delay_ms);
 void bm_reactor_set_fg_init_delay(BM_CLIENT *cli, uint32_t delay_ms);
 void bm_reactor_set_charge_limit(BM_CLIENT *cli, uint32_t limit_pct);
+void bm_reactor_set_force_bypass(BM_CLIENT *cli, int enable);
 void bm_reactor_set_freepps(BM_CLIENT *cli, int enable);
+void bm_reactor_set_freepps_ex(BM_CLIENT *cli, int enable, uint64_t now_ms);
 void bm_reactor_enable_altmode_pan(BM_CLIENT *cli, uint32_t delay_ms,
                                    void (*on_altmode)(void *ctx, uint32_t packed),
                                    void *altmode_ctx);

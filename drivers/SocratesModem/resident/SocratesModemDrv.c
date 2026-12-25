@@ -1961,6 +1961,13 @@ static void handle_qmi_cli_rx(SOCRATES_MODEM_CTX *c, uint32_t src_port, const ui
                 }
             }
         }
+    } else if (src_port == c->uim_port && c->uim_port != 0u && hdr.msg_id == RADIO_UIM_GET_SLOTS_STATUS && qok) {
+        radio_uim_slots_carriers sc;
+        if (radio_qmi_parse_uim_slots_carriers(data, len, &sc)) {
+            c->status.slot_present_mask = sc.slot_present_mask;
+            c->status.slot_carrier_mask = sc.slot_carrier_mask;
+            memcpy(c->status.slot_carrier, sc.slot_carrier, sizeof(c->status.slot_carrier));
+        }
     } else if (src_port == c->nas_port && c->nas_port != 0u) {
         if (hdr.msg_id == RADIO_NAS_GET_SERVING_SYSTEM && qok) {
             radio_nas_serving_sys ss;
@@ -2837,6 +2844,7 @@ restart_mpss:;
                     (void)send_qmi_get(c, c->dms_node, c->dms_port, RADIO_DMS_GET_REV_ID);
                     (void)send_qmi_get(c, c->dms_node, c->dms_port, RADIO_DMS_GET_OP_MODE);
                     (void)send_qmi_get(c, c->uim_node, c->uim_port, RADIO_UIM_GET_CARD_STATUS);
+                    (void)send_qmi_get(c, c->uim_node, c->uim_port, RADIO_UIM_GET_SLOTS_STATUS);
                     last_poll = now;
                 } else if (initial_queried && !c->online_sent && since_boot_ms >= 1500) {
                     c->online_sent = 1;
@@ -2849,6 +2857,7 @@ restart_mpss:;
                         c->usim_prov_sent = 0;
                     }
                     (void)send_qmi_get(c, c->uim_node, c->uim_port, RADIO_UIM_GET_CARD_STATUS);
+                    (void)send_qmi_get(c, c->uim_node, c->uim_port, RADIO_UIM_GET_SLOTS_STATUS);
                     (void)send_qmi_get(c, c->nas_node, c->nas_port, RADIO_NAS_GET_SERVING_SYSTEM);
                     (void)send_qmi_get(c, c->nas_node, c->nas_port, 0x0025u);
                     last_poll = now;
@@ -2856,6 +2865,7 @@ restart_mpss:;
                     last_poll = now;
                     (void)send_qmi_get(c, c->dms_node, c->dms_port, RADIO_DMS_GET_OP_MODE);
                     (void)send_qmi_get(c, c->uim_node, c->uim_port, RADIO_UIM_GET_CARD_STATUS);
+                    (void)send_qmi_get(c, c->uim_node, c->uim_port, RADIO_UIM_GET_SLOTS_STATUS);
                     (void)send_qmi_get(c, c->nas_node, c->nas_port, RADIO_NAS_GET_SERVING_SYSTEM);
                     (void)send_qmi_get(c, c->nas_node, c->nas_port, RADIO_NAS_GET_SIGNAL_INFO);
                     (void)send_qmi_get(c, c->nas_node, c->nas_port, 0x0031u); /* RF_BAND */
@@ -3444,6 +3454,128 @@ static int modem_qmi_xfer_sync(
     return ok;
 }
 
+static uint32_t modem_read_reg_dword(PCWSTR val_name, uint32_t def_val)
+{
+    UNICODE_STRING uk, uv;
+    OBJECT_ATTRIBUTES oa;
+    HANDLE hk = NULL;
+    UCHAR kv_buf[64];
+    ULONG rlen = 0u;
+    uint32_t out = def_val;
+
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL || !val_name) return out;
+    RtlInitUnicodeString(&uk, L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\SocratesModem\\Parameters");
+    InitializeObjectAttributes(&oa, &uk, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    if (!NT_SUCCESS(ZwOpenKey(&hk, KEY_READ, &oa))) return out;
+    RtlInitUnicodeString(&uv, val_name);
+    if (NT_SUCCESS(ZwQueryValueKey(hk, &uv, KeyValuePartialInformation, kv_buf, sizeof(kv_buf), &rlen))) {
+        KEY_VALUE_PARTIAL_INFORMATION *kv = (KEY_VALUE_PARTIAL_INFORMATION *)kv_buf;
+        if (kv->Type == REG_DWORD && kv->DataLength >= sizeof(ULONG)) {
+            ULONG v = 0u;
+            memcpy(&v, kv->Data, sizeof(ULONG));
+            out = (uint32_t)v;
+        }
+    }
+    ZwClose(hk);
+    return out;
+}
+
+static void modem_write_reg_dword(PCWSTR val_name, uint32_t val)
+{
+    UNICODE_STRING uk, uv;
+    OBJECT_ATTRIBUTES oa;
+    HANDLE hk = NULL;
+    ULONG disp = 0u;
+    ULONG v = (ULONG)val;
+
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL || !val_name) return;
+    RtlInitUnicodeString(&uk, L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\SocratesModem\\Parameters");
+    InitializeObjectAttributes(&oa, &uk, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    if (!NT_SUCCESS(ZwCreateKey(&hk, KEY_WRITE, &oa, 0u, NULL, REG_OPTION_NON_VOLATILE, &disp))) return;
+    RtlInitUnicodeString(&uv, val_name);
+    (void)ZwSetValueKey(hk, &uv, 0u, REG_DWORD, &v, sizeof(ULONG));
+    ZwClose(hk);
+}
+
+static int modem_ascii_ieq(const char *a, size_t alen, const char *b)
+{
+    if (!a || !b) return 0;
+    size_t i = 0u;
+    for (; i < alen && b[i] != '\0'; ++i) {
+        char ca = a[i], cb = b[i];
+        if (ca >= 'A' && ca <= 'Z') ca = (char)(ca + 32);
+        if (cb >= 'A' && cb <= 'Z') cb = (char)(cb + 32);
+        if (ca != cb) return 0;
+    }
+    return (i == alen && b[i] == '\0') ? 1 : 0;
+}
+
+static const char *modem_default_apn_for_ctx(SOCRATES_MODEM_CTX *c)
+{
+    uint32_t mcc = c->status.nas_mcc;
+    uint32_t mnc = c->status.nas_mnc;
+    if (mcc == 460u) {
+        if (mnc == 0u || mnc == 2u || mnc == 4u || mnc == 7u || mnc == 8u) return "cmnet";
+        if (mnc == 1u || mnc == 6u || mnc == 9u) return "3gnet";
+        if (mnc == 3u || mnc == 5u || mnc == 11u) return "ctnet";
+        if (mnc == 15u) return "cbnet";
+    }
+    uint32_t sel = (c->selected_slot_idx < 2u) ? c->selected_slot_idx : 0u;
+    const char *sc = c->status.slot_carrier[sel];
+    if (sc[0] == 'C' && sc[1] == 'M' && sc[2] == 'C' && sc[3] == 'C') return "cmnet";
+    if (sc[0] == 'C' && sc[1] == 'U' && sc[2] == 'C' && sc[3] == 'C') return "3gnet";
+    if (sc[0] == 'C' && sc[1] == 'T' && sc[2] == 'C' && sc[3] == 'C') return "ctnet";
+    if (sc[0] == 'C' && sc[1] == 'B' && sc[2] == 'N' && sc[3] == '\0') return "cbnet";
+    return NULL;
+}
+
+static uint8_t modem_wwan_find_data_profile(SOCRATES_MODEM_CTX *c, uint8_t *rx, const char *want_apn)
+{
+    if (!want_apn || !want_apn[0]) return 1u;
+    uint32_t rlen = 0u;
+    uint16_t qr = 0u, qe = 0u;
+    if (!modem_qmi_xfer_sync(c, 1u, 0x002Au, NULL, 0u, rx, &rlen, 3000u, &qr, &qe)) {
+        return 1u;
+    }
+    uint16_t list_len = 0u;
+    const uint8_t *lp = radio_qmi_find_tlv(rx, rlen, 0x01u, &list_len);
+    if (!lp || list_len < 1u) return 1u;
+
+    uint8_t prof_ids[16];
+    uint32_t prof_cnt = 0u;
+    uint8_t cnt = lp[0];
+    size_t pos = 1u;
+    for (uint8_t i = 0u; i < cnt && pos + 3u <= (size_t)list_len; ++i) {
+        uint8_t ptype = lp[pos + 0u];
+        uint8_t pidx  = lp[pos + 1u];
+        uint8_t nlen  = lp[pos + 2u];
+        pos += 3u;
+        if (pos + (size_t)nlen > (size_t)list_len) break;
+        pos += (size_t)nlen;
+        if (ptype == 0u /* 3GPP */ && pidx > 0u && prof_cnt < 16u) {
+            prof_ids[prof_cnt++] = pidx;
+        }
+    }
+
+    for (uint32_t i = 0u; i < prof_cnt; ++i) {
+        uint8_t req_tlv[16];
+        uint8_t pid[2] = { 0u /* 3GPP */, prof_ids[i] };
+        uint32_t tlen = wwan_tlv_add(req_tlv, 0u, 0x01u, pid, 2u);
+        if (!modem_qmi_xfer_sync(c, 1u, 0x002Bu, req_tlv, tlen, rx, &rlen, 3000u, &qr, &qe)) continue;
+        uint16_t apn_len = 0u;
+        const uint8_t *ap = radio_qmi_find_tlv(rx, rlen, 0x14u, &apn_len);
+        if (!ap || apn_len == 0u) continue;
+        if (modem_ascii_ieq((const char *)ap, apn_len, "ims") ||
+            modem_ascii_ieq((const char *)ap, apn_len, "sos")) {
+            continue;
+        }
+        if (modem_ascii_ieq((const char *)ap, apn_len, want_apn)) {
+            return prof_ids[i];
+        }
+    }
+    return 1u;
+}
+
 static void modem_wwan_fill_state(SOCRATES_MODEM_CTX *c, SOCRATES_WWAN_STATE *st)
 {
     if (!c || !st) return;
@@ -3469,6 +3601,7 @@ static void modem_wwan_fill_state(SOCRATES_MODEM_CTX *c, SOCRATES_WWAN_STATE *st
     st->slot_present[1] = c->slot_present[1];
     st->slot_ready[0] = (c->slot_present[0] && (c->slot_app_state[0] == 7u || c->slot_aid_len[0] > 0u)) ? 1u : 0u;
     st->slot_ready[1] = (c->slot_present[1] && (c->slot_app_state[1] == 7u || c->slot_aid_len[1] > 0u)) ? 1u : 0u;
+    memcpy(st->slot_carrier, c->status.slot_carrier, sizeof(st->slot_carrier));
     KeReleaseSpinLock(&c->status_lock, irql);
 
     st->radio_sw_on = c->wwan_radio_sw_on;
@@ -3527,19 +3660,40 @@ static int modem_wwan_connect_locked(SOCRATES_MODEM_CTX *c, const char *req_apn)
     }
 
     /* 3. Canonical QMI WDS sequence for SM8550 MPSS:
-     *    BIND_MUX_DATA_PORT (0x00A2) -> BIND_SUBSCRIPTION (0x00AF) -> SET_IP_FAMILY (0x004D) -> START (0x0020, profile=1)
-     *    Note: Never send bare TLV 0x14 (APN) without profile=1 on SM8550 (triggers ds_rmnet_meta_sm.c:5622 assert). */
-    (void)req_apn;
+     *    BIND_MUX_DATA_PORT (0x00A2) -> BIND_SUBSCRIPTION (0x00AF) -> SET_IP_FAMILY (0x004D) -> START (0x0020, profile)
+     *    Note: Both SIM slots provision into GW_PRIMARY, which in WDS_BIND_SUBSCRIPTION (0x00AF) is sub_id=1
+     *    (WDS_PRIMARY_SUBS_V01; 0=DONT_CARE). Also match carrier APN profile (e.g. CMCC Profile 3 "CMNET")
+     *    because empty Profile 1 on CMCC 5G NR SA can attach IPv6-only (err=14, verbose 2/208).
+     *    Never send bare TLV 0x14 (APN) without profile TLV 0x31 on SM8550 (ds_rmnet_meta_sm.c:5622 assert). */
     if (c->status.nas_reg_state != 1u) {
         mlog_str(c, "[WWAN] WDS_START skipped: not registered yet\r\n");
         mlog_flush(c);
         ExFreePoolWithTag(rx, TAG_MODEM);
         return 0;
     }
-    for (uint32_t attempt = 0u; attempt < 2u; ++attempt) {
+
+    const char *want_apn = (req_apn && req_apn[0]) ? req_apn : modem_default_apn_for_ctx(c);
+    uint32_t sub_order[2] = { 1u /* WDS_PRIMARY_SUBS */, 0u /* WDS_DONT_CARE fallback */ };
+    uint8_t prof_order[2] = { 1u, 1u };
+    uint32_t prof_cnt = 1u;
+
+    /* Bind WDS_PRIMARY_SUBS before inspecting 3GPP profile list for carrier APN match */
+    {
+        uint32_t prim = 1u;
+        tlen = wwan_tlv_add(tlvs, 0u, 0x01u, &prim, 4u);
+        (void)modem_qmi_xfer_sync(c, 1u, 0x00AFu, tlvs, tlen, rx, &rlen, 3000u, &qr, &qe);
+        uint8_t matched = modem_wwan_find_data_profile(c, rx, want_apn);
+        if (matched != 1u) {
+            prof_order[0] = matched;
+            prof_order[1] = 1u;
+            prof_cnt = 2u;
+        }
+    }
+
+    for (uint32_t si = 0u; si < 2u && !ok; ++si) {
+        uint32_t sub_id = sub_order[si];
         uint32_t ep[2] = { 4u, 1u };
         uint8_t mux_id = 1u;
-        uint32_t sub_id = ((c->selected_slot_idx == 1u) ? 1u : 0u) ^ attempt;
 
         tlen = 0u;
         tlen = wwan_tlv_add(tlvs, tlen, 0x10u, ep, 8u);
@@ -3553,30 +3707,47 @@ static int modem_wwan_connect_locked(SOCRATES_MODEM_CTX *c, const char *req_apn)
         tlen = wwan_tlv_add(tlvs, 0u, 0x01u, &ip4, 1u);
         (void)modem_qmi_xfer_sync(c, 1u, 0x004Du, tlvs, tlen, rx, &rlen, 5000u, &qr, &qe);
 
-        uint8_t prof = 1u;
-        tlen = wwan_tlv_add(tlvs, 0u, 0x31u, &prof, 1u);
-        int start_ok = modem_qmi_xfer_sync(c, 1u, 0x0020u, tlvs, tlen, rx, &rlen, 25000u, &qr, &qe);
-        mlog_str(c, "[WWAN] WDS_START sub="); mlog_u32(c, sub_id);
-        mlog_str(c, " ok="); mlog_u32(c, (uint32_t)start_ok);
-        mlog_str(c, " res="); mlog_u32(c, qr); mlog_str(c, " err="); mlog_u32(c, qe); mlog_str(c, "\r\n");
-        if (start_ok || qe == 26u /* ERR_NO_EFFECT: already active */) {
-            uint32_t rend = (rlen >= 7u) ? (7u + le16(rx + 5u)) : 0u;
-            if (rend > rlen) rend = rlen;
-            for (uint32_t off = 7u; off + 3u <= rend; ) {
-                uint8_t t = rx[off];
-                uint16_t l = le16(rx + off + 1u);
-                off += 3u;
-                if (off + l > rend) break;
-                if (t == 0x01u && l >= 4u) {
-                    c->wwan_pkt_handle = le32(rx + off);
-                    break;
+        for (uint32_t pi = 0u; pi < prof_cnt && !ok; ++pi) {
+            uint8_t prof = prof_order[pi];
+            tlen = wwan_tlv_add(tlvs, 0u, 0x31u, &prof, 1u);
+            int start_ok = modem_qmi_xfer_sync(c, 1u, 0x0020u, tlvs, tlen, rx, &rlen, 25000u, &qr, &qe);
+            uint16_t vtype = 0u, vreason = 0u;
+            {
+                uint16_t vl = 0u;
+                const uint8_t *vp = radio_qmi_find_tlv(rx, rlen, 0x11u, &vl);
+                if (vp && vl >= 4u) {
+                    vtype = le16(vp + 0u);
+                    vreason = le16(vp + 2u);
                 }
-                off += l;
             }
-            ok = 1;
-            break;
+            mlog_str(c, "[WWAN] WDS_START sub="); mlog_u32(c, sub_id);
+            mlog_str(c, " prof="); mlog_u32(c, prof);
+            mlog_str(c, " ok="); mlog_u32(c, (uint32_t)start_ok);
+            mlog_str(c, " res="); mlog_u32(c, qr); mlog_str(c, " err="); mlog_u32(c, qe);
+            if (!start_ok && vtype != 0u) {
+                mlog_str(c, " vcer="); mlog_u32(c, vtype);
+                mlog_str(c, "/"); mlog_u32(c, vreason);
+            }
+            mlog_str(c, "\r\n");
+            if (start_ok || qe == 26u /* ERR_NO_EFFECT: already active */) {
+                uint32_t rend = (rlen >= 7u) ? (7u + le16(rx + 5u)) : 0u;
+                if (rend > rlen) rend = rlen;
+                for (uint32_t off = 7u; off + 3u <= rend; ) {
+                    uint8_t t = rx[off];
+                    uint16_t l = le16(rx + off + 1u);
+                    off += 3u;
+                    if (off + l > rend) break;
+                    if (t == 0x01u && l >= 4u) {
+                        c->wwan_pkt_handle = le32(rx + off);
+                        break;
+                    }
+                    off += l;
+                }
+                ok = 1;
+                break;
+            }
+            if (qe != 14u) break;
         }
-        if (qe != 14u) break;
     }
 
     /* 4. WDS_GET_CURRENT_SETTINGS (IPv4 addr/gw/mask/DNS/MTU) */
@@ -3702,13 +3873,19 @@ static int modem_bridge_ctrl_fn(void *modem_ctx, uint32_t cmd, SOCRATES_WWAN_STA
         c->status.uim_gw_pri = 0xffffu;
         c->status.uim_app_state = 0u;
         c->status.nas_reg_state = 0u;
+        c->status.nas_cs_attach = 0u;
         c->status.nas_ps_attach = 0u;
+        c->status.nas_rat = 0u;
+        c->status.nas_mcc = 0u;
+        c->status.nas_mnc = 0u;
+        c->status.nas_rsrp_dbm = 0;
         c->status.home_net_name[0] = '\0';
         KeReleaseSpinLock(&c->status_lock, irql);
+        modem_write_reg_dword(L"ActiveSlot", target);
         InterlockedExchange(&c->slot_switch_pending, 1);
         if (state) modem_wwan_fill_state(c, state);
         KeReleaseMutex(&c->wwan_mutex, FALSE);
-        mlog_str(c, "[WWAN] SELECT_SLOT idx="); mlog_u32(c, target); mlog_str(c, "\r\n");
+        mlog_str(c, "[WWAN] SELECT_SLOT idx="); mlog_u32(c, target); mlog_str(c, " (persisted)\r\n");
         mlog_flush(c);
         return 1;
     }
@@ -3742,15 +3919,18 @@ static NTSTATUS DispatchDeviceControl(PDEVICE_OBJECT dev, PIRP irp)
     if (!c) {
         st = STATUS_DEVICE_NOT_READY;
     } else if (code == IOCTL_SOCRATES_MODEM_GET_STATUS) {
-        if (out_len < sizeof(SOCRATES_MODEM_STATUS) || !buf) {
+        if (out_len < SOCRATES_MODEM_STATUS_V1_SIZE || !buf) {
             st = STATUS_BUFFER_TOO_SMALL;
         } else {
+            ULONG copy_len = (out_len >= sizeof(SOCRATES_MODEM_STATUS))
+                                 ? (ULONG)sizeof(SOCRATES_MODEM_STATUS)
+                                 : (ULONG)SOCRATES_MODEM_STATUS_V1_SIZE;
             KIRQL irql;
             KeAcquireSpinLock(&c->status_lock, &irql);
-            memcpy(buf, &c->status, sizeof(SOCRATES_MODEM_STATUS));
+            memcpy(buf, &c->status, copy_len);
             KeReleaseSpinLock(&c->status_lock, irql);
             st = STATUS_SUCCESS;
-            info = sizeof(SOCRATES_MODEM_STATUS);
+            info = copy_len;
         }
     } else if (code == IOCTL_SOCRATES_MODEM_SET_OP_MODE) {
         if (in_len < sizeof(uint32_t) || !buf) {
@@ -3947,7 +4127,10 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING reg_path)
     KeInitializeMutex(&c->wwan_mutex, 0);
     c->wwan_radio_sw_on = 1u;
     c->wwan_mtu = 1432u;
-    c->selected_slot_idx = 0xFFu;
+    {
+        uint32_t saved_slot = modem_read_reg_dword(L"ActiveSlot", 0xFFu);
+        c->selected_slot_idx = (saved_slot < 2u) ? saved_slot : 0xFFu;
+    }
     KeInitializeEvent(&c->ipcc_event, SynchronizationEvent, FALSE);
     KeInitializeEvent(&c->stop_event, NotificationEvent, FALSE);
     KeInitializeEvent(&c->cmd_event, SynchronizationEvent, FALSE);

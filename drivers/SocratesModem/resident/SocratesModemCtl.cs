@@ -340,6 +340,19 @@ internal static class SocratesModemCtl
             BitConverter.ToUInt32(buf, 116), BitConverter.ToUInt32(buf, 120),
             BitConverter.ToInt32(buf, 124), BitConverter.ToInt32(buf, 128),
             BitConverter.ToInt32(buf, 132) / 10.0);
+        if (ret >= 320u)
+        {
+            uint slotPresMask = BitConverter.ToUInt32(buf, 280);
+            uint slotCarMask = BitConverter.ToUInt32(buf, 284);
+            if ((slotCarMask & 0x3u) != 0u)
+            {
+                string s1 = Encoding.ASCII.GetString(buf, 288, 16).Split('\0')[0].Trim();
+                string s2 = Encoding.ASCII.GetString(buf, 304, 16).Split('\0')[0].Trim();
+                if (string.IsNullOrEmpty(s1)) s1 = ((slotPresMask & 1u) != 0u) ? "UNKNOWN" : "ABSENT";
+                if (string.IsNullOrEmpty(s2)) s2 = ((slotPresMask & 2u) != 0u) ? "UNKNOWN" : "ABSENT";
+                Console.WriteLine("SLOTS     : 1={0} 2={1}", s1, s2);
+            }
+        }
     }
 
     public static int Main(string[] args)

@@ -56,7 +56,8 @@ typedef struct _SOCRATES_DATA_PKT {
     uint8_t  data[SOCRATES_DATA_MAX_PKT];
 } SOCRATES_DATA_PKT;
 
-#define SOCRATES_MODEM_STATUS_VERSION 1u
+#define SOCRATES_MODEM_STATUS_VERSION 2u
+#define SOCRATES_MODEM_STATUS_V1_SIZE 280u
 
 typedef struct _SOCRATES_MODEM_STATUS {
     uint32_t version;
@@ -101,7 +102,16 @@ typedef struct _SOCRATES_MODEM_STATUS {
 
     char     dms_rev[96];
     char     home_net_name[48];
+
+    /* v2 (offset 280..319): Zero-PII per-slot sanitized carrier codes from QMI_UIM_GET_SLOTS_STATUS */
+    uint32_t slot_present_mask; /* bit0=slot1 present, bit1=slot2 present */
+    uint32_t slot_carrier_mask; /* bit0=slot1 carrier populated, bit1=slot2 carrier populated */
+    char     slot_carrier[2][16]; /* ASCII: "CMCC"/"CUCC"/"CTCC"/"CBN"/"ABSENT"/"UNKNOWN" */
 } SOCRATES_MODEM_STATUS;
+
+#if defined(__STDC_VERSION__) && (__STDC_VERSION__ >= 201112L)
+_Static_assert(sizeof(SOCRATES_MODEM_STATUS) == 320u, "SOCRATES_MODEM_STATUS must be 320 bytes");
+#endif
 
 #define SOCRATES_QMI_MAX_PAYLOAD 1024u
 

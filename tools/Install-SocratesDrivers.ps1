@@ -7,9 +7,11 @@
     2. Imports public test certificates (certs\*.cer) into Root and TrustedPublisher.
     3. Installs all PnP drivers under .\drivers\ via pnputil.
     4. Installs and registers SocratesModem.sys (AUTO_START) and SocratesNet (MBBCx 5G).
+    5. Installs and registers K60CamHal.sys (AUTO_START) + 4 Windows 11 Native Virtual Cameras.
 #>
 param(
     [switch]$SkipModem,
+    [switch]$SkipCamera,
     [switch]$SkipCerts
 )
 
@@ -95,6 +97,38 @@ if (-not $SkipModem) {
     if (-not (Test-Path "$env:SystemRoot\System32\drivers\socrates_modem\modem.mdt")) {
         Write-Warning "Firmware not found at C:\Windows\System32\drivers\socrates_modem\modem.mdt"
         Write-Warning "Please run tools\Extract-SocratesFirmware.py from your own K60 Pro in Android and copy socrates_modem\ & socrates_adsp\ into C:\Windows\System32\drivers\."
+    }
+}
+
+# 5. Install Native Quad-Camera Stack (K60CamHal.sys + K60CamSource.dll + 4 Virtual Cameras)
+if (-not $SkipCamera) {
+    $camDir = Join-Path $Root "drivers\K60Camera"
+    $camHal = Join-Path $camDir "K60CamHal.sys"
+    if (Test-Path $camHal) {
+        $camTarget = "C:\K60CamHal"
+        Write-Host "[CAM] Installing Redmi K60 Pro Native Quad-Camera (K60CamHal + FrameServer Virtual Cameras)..." -ForegroundColor Green
+        Get-Process -Name "WindowsCamera" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+        sc.exe stop FrameServer 2>$null | Out-Null
+        Start-Sleep -Seconds 2
+        sc.exe stop K60CamHal 2>$null | Out-Null
+        Start-Sleep -Seconds 2
+
+        New-Item -ItemType Directory -Path $camTarget -Force | Out-Null
+        foreach ($f in @("K60CamHal.sys", "K60CamSource.dll", "k60cam_reg.exe", "k60camhal_cli.exe")) {
+            $src = Join-Path $camDir $f
+            if (Test-Path $src) { Copy-Item $src (Join-Path $camTarget $f) -Force }
+        }
+
+        $exists = sc.exe query K60CamHal 2>&1 | Out-String
+        if ($exists -match "1060") {
+            sc.exe create K60CamHal binPath= "$camTarget\K60CamHal.sys" type= kernel start= auto DisplayName= "Redmi K60 Pro Multi-Camera Kernel HAL" | Out-Null
+        } else {
+            sc.exe config K60CamHal binPath= "$camTarget\K60CamHal.sys" type= kernel start= auto | Out-Null
+        }
+        sc.exe start K60CamHal 2>$null | Out-Null
+        if (Test-Path "$camTarget\k60cam_reg.exe") {
+            & "$camTarget\k60cam_reg.exe" register 90 0 | Out-Host
+        }
     }
 }
 

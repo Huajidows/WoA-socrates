@@ -27,7 +27,7 @@
 #define TAG_SNET            'MBBS'
 #define SNET_DEFAULT_MTU    1432u
 #define SNET_MAX_FRAME      1536u
-#define SNET_RX_RING_CAP    256u
+#define SNET_RX_RING_CAP    512u
 #define SNET_MBIM_MAX_MSG   2048u
 #define SNET_CMD_Q_CAP      16u
 #define SNET_RSP_Q_CAP      32u
@@ -60,7 +60,20 @@ typedef struct _SNET_DEVICE_CTX {
     /* NetAdapterCx RX queue + staging ring */
     KSPIN_LOCK              RxLock;
     NETPACKETQUEUE          RxQueue;
+    BOOLEAN                 RxQueueActive;
     BOOLEAN                 RxNotifyEnabled;
+    volatile LONG           RxNotifyInFlight;
+    volatile LONG64         RxAdvanceCalls;
+    volatile LONG64         RxDelivered;
+    volatile LONG64         RxNotifyCount;
+    volatile LONG64         RxOversizeDrops;
+    volatile LONG64         RxBadFragCount;
+    volatile LONG64         RxQueueInactiveDrops;
+    volatile LONG64         RxStallKicks;
+    ULONG                   RxMaxFragCap;
+    LONG64                  LastSeenAdvanceCalls;
+    ULONG                   StallTicks;
+    ULONG                   DiagTicks;
     SNET_RX_PKT            *RxRing;
     uint32_t                RxHead;
     uint32_t                RxTail;
@@ -93,6 +106,8 @@ typedef struct _SNET_DEVICE_CTX {
     uint32_t                LastRssi;
     uint32_t                LastRadioOn;
     uint32_t                LastActiveSlot;
+    uint32_t                LastMcc;
+    uint32_t                LastMnc;
     uint32_t                LastSlotState[2];
 
     /* Stats */
@@ -135,6 +150,10 @@ static VOID SnetLogStr(SNET_DEVICE_CTX *d, const CHAR *s)
     if (!d || !d->LogBuf || !s) return;
     KIRQL irql;
     KeAcquireSpinLock(&d->LogLock, &irql);
+    if (d->LogPos >= SNET_LOG_CAP - 1024u && d->LogFlushed >= d->LogPos) {
+        d->LogPos = 0u;
+        d->LogFlushed = 0u;
+    }
     while (*s && d->LogPos + 1u < SNET_LOG_CAP) d->LogBuf[d->LogPos++] = *s++;
     d->LogBuf[d->LogPos] = '\0';
     KeReleaseSpinLock(&d->LogLock, irql);
@@ -180,15 +199,79 @@ static VOID SnetLogFlush(SNET_DEVICE_CTX *d)
         ZwWriteFile(fh, NULL, NULL, NULL, &isb, d->LogBuf + fl, pos - fl, NULL, NULL);
         ZwClose(fh);
         d->LogFlushed = pos;
+        if (pos >= SNET_LOG_CAP - 1024u) {
+            KIRQL irql;
+            KeAcquireSpinLock(&d->LogLock, &irql);
+            if (d->LogFlushed == d->LogPos) {
+                d->LogPos = 0u;
+                d->LogFlushed = 0u;
+                d->LogBuf[0] = '\0';
+            }
+            KeReleaseSpinLock(&d->LogLock, irql);
+        }
     }
+}
+
+static VOID SnetLogRxDiag(SNET_DEVICE_CTX *d, const CHAR *tag)
+{
+    uint32_t head = 0u, tail = 0u, used = 0u;
+    BOOLEAN active = FALSE, armed = FALSE, has_q = FALSE;
+    KIRQL irql;
+    KeAcquireSpinLock(&d->RxLock, &irql);
+    head = d->RxHead;
+    tail = d->RxTail;
+    used = (head + SNET_RX_RING_CAP - tail) % SNET_RX_RING_CAP;
+    active = d->RxQueueActive;
+    armed = d->RxNotifyEnabled;
+    has_q = (d->RxQueue != NULL);
+    KeReleaseSpinLock(&d->RxLock, irql);
+
+    SnetLogStr(d, tag);
+    SnetLogStr(d, " q="); SnetLogU32(d, has_q ? 1u : 0u);
+    SnetLogStr(d, " act="); SnetLogU32(d, active ? 1u : 0u);
+    SnetLogStr(d, " arm="); SnetLogU32(d, armed ? 1u : 0u);
+    SnetLogStr(d, " used="); SnetLogU32(d, used);
+    SnetLogStr(d, " tx="); SnetLogU32(d, (ULONG)d->TxPackets);
+    SnetLogStr(d, " rx="); SnetLogU32(d, (ULONG)d->RxPackets);
+    SnetLogStr(d, " del="); SnetLogU32(d, (ULONG)d->RxDelivered);
+    SnetLogStr(d, " adv="); SnetLogU32(d, (ULONG)d->RxAdvanceCalls);
+    SnetLogStr(d, " ntf="); SnetLogU32(d, (ULONG)d->RxNotifyCount);
+    SnetLogStr(d, " drp="); SnetLogU32(d, (ULONG)d->RxDrops);
+    SnetLogStr(d, " ina="); SnetLogU32(d, (ULONG)d->RxQueueInactiveDrops);
+    SnetLogStr(d, " ovs="); SnetLogU32(d, (ULONG)d->RxOversizeDrops);
+    SnetLogStr(d, " bfg="); SnetLogU32(d, (ULONG)d->RxBadFragCount);
+    SnetLogStr(d, " kick="); SnetLogU32(d, (ULONG)d->RxStallKicks);
+    SnetLogStr(d, " fcap="); SnetLogU32(d, d->RxMaxFragCap);
+    SnetLogStr(d, "\r\n");
 }
 
 /* ============================================================================
  * Carrier / RF Helpers
  * ========================================================================== */
+static int SnetEffectivePlmn(const SOCRATES_WWAN_STATE *st, uint32_t *out_mcc, uint32_t *out_mnc)
+{
+    if (st->mcc != 0u) {
+        *out_mcc = st->mcc;
+        *out_mnc = st->mnc;
+        return 1;
+    }
+    uint32_t slot = (st->active_slot_idx < 2u) ? st->active_slot_idx : 0u;
+    const char *sc = st->slot_carrier[slot];
+    if (sc[0] == 'C' && sc[1] == 'M' && sc[2] == 'C' && sc[3] == 'C') { *out_mcc = 460u; *out_mnc = 0u;  return 1; }
+    if (sc[0] == 'C' && sc[1] == 'U' && sc[2] == 'C' && sc[3] == 'C') { *out_mcc = 460u; *out_mnc = 1u;  return 1; }
+    if (sc[0] == 'C' && sc[1] == 'T' && sc[2] == 'C' && sc[3] == 'C') { *out_mcc = 460u; *out_mnc = 11u; return 1; }
+    if (sc[0] == 'C' && sc[1] == 'B' && sc[2] == 'N' && sc[3] == '\0') { *out_mcc = 460u; *out_mnc = 15u; return 1; }
+    *out_mcc = 0u;
+    *out_mnc = 0u;
+    return 0;
+}
+
 static void SnetFormatPlmnAscii(char dst[8], uint32_t mcc, uint32_t mnc)
 {
-    if (mcc == 0u) { mcc = 460u; mnc = 1u; }
+    if (mcc == 0u) {
+        dst[0] = '\0';
+        return;
+    }
     dst[0] = (char)('0' + (mcc / 100u) % 10u);
     dst[1] = (char)('0' + (mcc / 10u) % 10u);
     dst[2] = (char)('0' + (mcc % 10u));
@@ -204,22 +287,46 @@ static void SnetFormatPlmnAscii(char dst[8], uint32_t mcc, uint32_t mnc)
     }
 }
 
+static void SnetBuildSynthIccid(const SOCRATES_WWAN_STATE *st, uint32_t slot, char dst[24])
+{
+    /* Strictly synthetic zero-PII 20-digit ICCID using carrier IIN prefix + slot suffix */
+    uint32_t mcc = 0u, mnc = 0u;
+    const char *iin = "898600";
+    if (SnetEffectivePlmn(st, &mcc, &mnc) && mcc == 460u) {
+        if (mnc == 1u || mnc == 6u || mnc == 9u) iin = "898601";
+        else if (mnc == 3u || mnc == 5u || mnc == 11u) iin = "898611";
+        else if (mnc == 15u) iin = "898615";
+        else iin = "898600";
+    }
+    for (uint32_t i = 0u; i < 6u; ++i) dst[i] = iin[i];
+    for (uint32_t i = 6u; i < 19u; ++i) dst[i] = '0';
+    dst[19] = (slot == 1u) ? '2' : '1';
+    dst[20] = '\0';
+}
+
 static const char *SnetCarrierName(const SOCRATES_WWAN_STATE *st)
 {
-    if (st->mcc == 460u && (st->mnc == 1u || st->mnc == 6u || st->mnc == 9u)) return "China Unicom";
-    if (st->mcc == 460u && (st->mnc == 0u || st->mnc == 2u || st->mnc == 4u || st->mnc == 7u || st->mnc == 8u)) return "China Mobile";
-    if (st->mcc == 460u && (st->mnc == 3u || st->mnc == 5u || st->mnc == 11u)) return "China Telecom";
-    if (st->mcc == 460u && st->mnc == 15u) return "China Broadnet";
+    uint32_t mcc = 0u, mnc = 0u;
+    if (SnetEffectivePlmn(st, &mcc, &mnc) && mcc == 460u) {
+        if (mnc == 1u || mnc == 6u || mnc == 9u) return "China Unicom";
+        if (mnc == 0u || mnc == 2u || mnc == 4u || mnc == 7u || mnc == 8u) return "China Mobile";
+        if (mnc == 3u || mnc == 5u || mnc == 11u) return "China Telecom";
+        if (mnc == 15u) return "China Broadnet";
+    }
     if (st->home_name[0]) return st->home_name;
     return "5G Cellular";
 }
 
-static const char *SnetDefaultApn(uint32_t mcc, uint32_t mnc)
+static const char *SnetDefaultApn(const SOCRATES_WWAN_STATE *st)
 {
-    if (mcc == 460u && (mnc == 0u || mnc == 2u || mnc == 4u || mnc == 7u || mnc == 8u)) return "cmnet";
-    if (mcc == 460u && (mnc == 3u || mnc == 5u || mnc == 11u)) return "ctnet";
-    if (mcc == 460u && mnc == 15u) return "cbnet";
-    return "3gnet";
+    uint32_t mcc = 0u, mnc = 0u;
+    if (SnetEffectivePlmn(st, &mcc, &mnc) && mcc == 460u) {
+        if (mnc == 0u || mnc == 2u || mnc == 4u || mnc == 7u || mnc == 8u) return "cmnet";
+        if (mnc == 3u || mnc == 5u || mnc == 11u) return "ctnet";
+        if (mnc == 15u) return "cbnet";
+        if (mnc == 1u || mnc == 6u || mnc == 9u) return "3gnet";
+    }
+    return "cmnet";
 }
 
 static uint32_t SnetMapRsrpToRssi(int32_t rsrp_dbm, uint32_t registered)
@@ -287,6 +394,11 @@ static void SnetRxFromModem(void *net_ctx, uint8_t mux_id, const uint8_t *ip_pkt
     NETPACKETQUEUE rxq = NULL;
     KIRQL irql;
     KeAcquireSpinLock(&d->RxLock, &irql);
+    if (!d->RxQueueActive || !d->RxQueue) {
+        InterlockedIncrement64(&d->RxQueueInactiveDrops);
+        KeReleaseSpinLock(&d->RxLock, irql);
+        return;
+    }
     uint32_t next = (d->RxHead + 1u) % SNET_RX_RING_CAP;
     if (next != d->RxTail) {
         d->RxRing[d->RxHead].len = ip_len;
@@ -297,11 +409,19 @@ static void SnetRxFromModem(void *net_ctx, uint8_t mux_id, const uint8_t *ip_pkt
     } else {
         InterlockedIncrement64(&d->RxDrops);
     }
-    rxq = d->RxQueue;
+    /* Strict NetAdapterCx one-shot edge-triggered notification contract:
+     * only notify when armed, disarm atomically, and guard rxq lifetime via RxNotifyInFlight. */
+    if (d->RxNotifyEnabled) {
+        d->RxNotifyEnabled = FALSE;
+        rxq = d->RxQueue;
+        InterlockedIncrement(&d->RxNotifyInFlight);
+    }
     KeReleaseSpinLock(&d->RxLock, irql);
 
     if (rxq) {
         NetRxQueueNotifyMoreReceivedPacketsAvailable(rxq);
+        InterlockedIncrement64(&d->RxNotifyCount);
+        InterlockedDecrement(&d->RxNotifyInFlight);
     }
 }
 
@@ -466,12 +586,16 @@ static uint32_t SnetBuildReadyStatus(const SOCRATES_WWAN_STATE *st, uint8_t *buf
     memset(buf, 0, 28u);
     uint32_t cur = 28u, off = 0, len = 0;
     uint32_t slot = (st->active_slot_idx < 2u) ? st->active_slot_idx : 0u;
+    uint32_t mcc = 0u, mnc = 0u;
+    int has_plmn = SnetEffectivePlmn(st, &mcc, &mnc);
+    int carrier_known = has_plmn || (st->slot_carrier[slot][0] == 'U');
     uint32_t ready_state = !st->slot_present[slot] ? 2u /* SimNotInserted */
-                         : (st->sim_ready ? 1u /* Initialized */ : 0u /* NotInitialized */);
+                         : ((st->sim_ready && carrier_known) ? 1u /* Initialized */ : 0u /* NotInitialized */);
     mbim_wr32(buf + 0, ready_state);
     if (ready_state == 1u) {
-        char plmn[8], sub[20];
-        SnetFormatPlmnAscii(plmn, st->mcc, st->mnc);
+        char plmn[8], sub[20], iccid[24];
+        if (!has_plmn) { mcc = 460u; mnc = 0u; }
+        SnetFormatPlmnAscii(plmn, mcc, mnc);
         uint32_t p = 0;
         while (plmn[p] && p < 6u) { sub[p] = plmn[p]; p++; }
         while (p < 14u) sub[p++] = '0';
@@ -479,7 +603,7 @@ static uint32_t SnetBuildReadyStatus(const SOCRATES_WWAN_STATE *st, uint8_t *buf
         sub[15] = '\0';
         len = mbim_append_ascii_as_utf16(buf, &cur, sub, cap, &off);
         mbim_wr32(buf + 4, off); mbim_wr32(buf + 8, len);
-        const char *iccid = (slot == 1u) ? "89860100000000000002" : "89860100000000000001";
+        SnetBuildSynthIccid(st, slot, iccid);
         len = mbim_append_ascii_as_utf16(buf, &cur, iccid, cap, &off);
         mbim_wr32(buf + 12, off); mbim_wr32(buf + 16, len);
     }
@@ -567,13 +691,16 @@ static uint32_t SnetBuildProviderStruct(const SOCRATES_WWAN_STATE *st, uint32_t 
      * 20:CellularClass, 24:Rssi, 28:ErrorRate */
     memset(buf, 0, 32u);
     uint32_t cur = 32u, off = 0, len = 0;
+    uint32_t mcc = 0u, mnc = 0u;
     char plmn[8];
-    SnetFormatPlmnAscii(plmn, st->mcc, st->mnc);
-    len = mbim_append_ascii_as_utf16(buf, &cur, plmn, cap, &off);
-    mbim_wr32(buf + 0, off); mbim_wr32(buf + 4, len);
+    if (SnetEffectivePlmn(st, &mcc, &mnc)) {
+        SnetFormatPlmnAscii(plmn, mcc, mnc);
+        len = mbim_append_ascii_as_utf16(buf, &cur, plmn, cap, &off);
+        mbim_wr32(buf + 0, off); mbim_wr32(buf + 4, len);
+        len = mbim_append_ascii_as_utf16(buf, &cur, SnetCarrierName(st), cap, &off);
+        mbim_wr32(buf + 12, off); mbim_wr32(buf + 16, len);
+    }
     mbim_wr32(buf + 8, prov_state);
-    len = mbim_append_ascii_as_utf16(buf, &cur, SnetCarrierName(st), cap, &off);
-    mbim_wr32(buf + 12, off); mbim_wr32(buf + 16, len);
     mbim_wr32(buf + 20, 1u); /* GSM */
     mbim_wr32(buf + 24, SnetMapRsrpToRssi(st->rsrp_dbm, st->registered));
     mbim_wr32(buf + 28, 99u);
@@ -594,12 +721,15 @@ static uint32_t SnetBuildRegisterState(const SNET_DEVICE_CTX *d, const SOCRATES_
     mbim_wr32(buf + 12, st->registered ? (MBIM_DC_5G_NSA | MBIM_DC_LTE) : 0u);
     mbim_wr32(buf + 16, 1u); /* GSM */
     if (st->registered) {
-        char plmn[8];
-        SnetFormatPlmnAscii(plmn, st->mcc, st->mnc);
-        len = mbim_append_ascii_as_utf16(buf, &cur, plmn, cap, &off);
-        mbim_wr32(buf + 20, off); mbim_wr32(buf + 24, len);
-        len = mbim_append_ascii_as_utf16(buf, &cur, SnetCarrierName(st), cap, &off);
-        mbim_wr32(buf + 28, off); mbim_wr32(buf + 32, len);
+        uint32_t mcc = 0u, mnc = 0u;
+        if (SnetEffectivePlmn(st, &mcc, &mnc)) {
+            char plmn[8];
+            SnetFormatPlmnAscii(plmn, mcc, mnc);
+            len = mbim_append_ascii_as_utf16(buf, &cur, plmn, cap, &off);
+            mbim_wr32(buf + 20, off); mbim_wr32(buf + 24, len);
+            len = mbim_append_ascii_as_utf16(buf, &cur, SnetCarrierName(st), cap, &off);
+            mbim_wr32(buf + 28, off); mbim_wr32(buf + 32, len);
+        }
     }
     mbim_wr32(buf + 44, 2u); /* RegistrationFlag: PacketServiceAutomaticAttach */
     if (hdr_sz >= 52u) {
@@ -724,7 +854,7 @@ static uint32_t SnetBuildProvisionedContexts(const SOCRATES_WWAN_STATE *st, uint
     uint32_t ecur = 52u, off = 0, len = 0;
     mbim_wr32(e + 0, 1u);
     memcpy(e + 4, kUuidContextInternet, 16u);
-    len = mbim_append_ascii_as_utf16(e, &ecur, SnetDefaultApn(st->mcc, st->mnc), cap - elem_off, &off);
+    len = mbim_append_ascii_as_utf16(e, &ecur, SnetDefaultApn(st), cap - elem_off, &off);
     mbim_wr32(e + 20, off); mbim_wr32(e + 24, len);
     mbim_wr32(buf + 4, elem_off);
     mbim_wr32(buf + 8, ecur);
@@ -827,7 +957,7 @@ static VOID SnetHandleMbimMessage(SNET_DEVICE_CTX *d, const uint8_t *msg, uint32
             mbim_wr16(info + 0, 0x0100u);
             mbim_wr16(info + 2, d->MbimExtVer);
             out_len = 4u;
-            SnetLogStr(d, "[MBIM] Negotiated MBIMEx=0x"); SnetLogHex(d, d->MbimExtVer); SnetLogStr(d, "\r\n");
+            SnetLogStr(d, "[MBIM] Negotiated MBIMEx="); SnetLogHex(d, d->MbimExtVer); SnetLogStr(d, "\r\n");
         } else if (cid == MBIM_CID_MS_SYS_CAPS) {
             out_len = SnetBuildSysCaps(&st, info);
         } else if (cid == MBIM_CID_MS_DEVICE_CAPS_V2) {
@@ -862,8 +992,11 @@ static VOID SnetHandleMbimMessage(SNET_DEVICE_CTX *d, const uint8_t *msg, uint32
             status = MBIM_STATUS_NO_DEVICE_SUPPORT;
         }
     } else if (memcmp(uuid, kUuidBasicConnect, 16u) == 0) {
-        SnetLogStr(d, "[MBIM BC] cid="); SnetLogU32(d, cid);
-        SnetLogStr(d, " type="); SnetLogU32(d, cmd_type); SnetLogStr(d, "\r\n");
+        /* Suppress noisy periodic REGISTER/PACKET/SIGNAL query spam while logging all other CIDs and SETs */
+        if (!(cmd_type == MBIM_CMD_QUERY && (cid == MBIM_CID_REGISTER_STATE || cid == MBIM_CID_PACKET_SERVICE || cid == MBIM_CID_SIGNAL_STATE))) {
+            SnetLogStr(d, "[MBIM BC] cid="); SnetLogU32(d, cid);
+            SnetLogStr(d, " type="); SnetLogU32(d, cmd_type); SnetLogStr(d, "\r\n");
+        }
         switch (cid) {
         case MBIM_CID_DEVICE_CAPS:
             out_len = SnetBuildDeviceCapsExact(&st, info, sizeof(info));
@@ -931,7 +1064,7 @@ static VOID SnetHandleMbimMessage(SNET_DEVICE_CTX *d, const uint8_t *msg, uint32
                         }
                     }
                     if (!st.apn[0]) {
-                        const char *def_apn = SnetDefaultApn(st.mcc, st.mnc);
+                        const char *def_apn = SnetDefaultApn(&st);
                         uint32_t i = 0u;
                         while (def_apn[i] && i + 1u < sizeof(st.apn)) { st.apn[i] = def_apn[i]; i++; }
                         st.apn[i] = '\0';
@@ -1052,15 +1185,25 @@ static VOID SnetWorkerRoutine(PVOID ctx)
                         SnetLogStr(d, " state="); SnetLogU32(d, cur_ss); SnetLogStr(d, "\r\n");
                     }
                 }
-                if (st.sim_ready != d->LastSimReady || st.active_slot_idx != d->LastActiveSlot) {
-                    d->LastSimReady = st.sim_ready;
+                uint32_t slot = (st.active_slot_idx < 2u) ? st.active_slot_idx : 0u;
+                uint32_t cur_mcc = 0u, cur_mnc = 0u;
+                int has_plmn = SnetEffectivePlmn(&st, &cur_mcc, &cur_mnc);
+                int carrier_known = has_plmn || (st.slot_carrier[slot][0] == 'U');
+                uint32_t eff_sim_ready = (st.sim_ready && carrier_known) ? 1u : 0u;
+                int plmn_changed = (cur_mcc != d->LastMcc || cur_mnc != d->LastMnc);
+                if (eff_sim_ready != d->LastSimReady || st.active_slot_idx != d->LastActiveSlot || (eff_sim_ready && plmn_changed)) {
+                    d->LastSimReady = eff_sim_ready;
                     d->LastActiveSlot = st.active_slot_idx;
+                    d->LastMcc = cur_mcc;
+                    d->LastMnc = cur_mnc;
                     uint32_t l = SnetBuildReadyStatus(&st, info, sizeof(info));
                     SnetSendUnsolicited(d, kUuidBasicConnect, MBIM_CID_SUBSCRIBER_READY_STATUS, info, l);
                 }
-                if (st.registered != d->LastRegistered || st.radio_sw_on != d->LastRadioOn) {
+                if (st.registered != d->LastRegistered || st.radio_sw_on != d->LastRadioOn || (st.registered && plmn_changed)) {
                     d->LastRegistered = st.registered;
                     d->LastRadioOn = st.radio_sw_on;
+                    d->LastMcc = cur_mcc;
+                    d->LastMnc = cur_mnc;
                     uint32_t l1 = SnetBuildRegisterState(d, &st, info, sizeof(info));
                     SnetSendUnsolicited(d, kUuidBasicConnect, MBIM_CID_REGISTER_STATE, info, l1);
                     uint32_t l2 = SnetBuildPacketService(d, &st, info);
@@ -1077,6 +1220,54 @@ static VOID SnetWorkerRoutine(PVOID ctx)
                     d->LastRssi = rssi;
                     uint32_t l3 = SnetBuildSignalState(d, &st, info);
                     SnetSendUnsolicited(d, kUuidBasicConnect, MBIM_CID_SIGNAL_STATE, info, l3);
+                }
+            }
+        }
+
+        /* 3. RX queue stall watchdog & periodic health telemetry */
+        {
+            NETPACKETQUEUE kick_q = NULL;
+            BOOLEAN was_armed = FALSE;
+            BOOLEAN has_backlog = FALSE;
+            LONG64 adv_now = InterlockedCompareExchange64(&d->RxAdvanceCalls, 0, 0);
+            KIRQL irql;
+            KeAcquireSpinLock(&d->RxLock, &irql);
+            has_backlog = (d->RxQueueActive && d->RxQueue != NULL && d->RxTail != d->RxHead);
+            if (has_backlog) {
+                if (d->RxNotifyEnabled) {
+                    d->RxNotifyEnabled = FALSE;
+                    kick_q = d->RxQueue;
+                    was_armed = TRUE;
+                    InterlockedIncrement(&d->RxNotifyInFlight);
+                    d->StallTicks = 0u;
+                } else if (adv_now == d->LastSeenAdvanceCalls) {
+                    d->StallTicks++;
+                    if (d->StallTicks >= 2u) { /* >= ~5s backlog with zero Advance progress */
+                        kick_q = d->RxQueue;
+                        InterlockedIncrement(&d->RxNotifyInFlight);
+                        InterlockedIncrement64(&d->RxStallKicks);
+                        d->StallTicks = 0u;
+                    }
+                } else {
+                    d->StallTicks = 0u;
+                }
+            } else {
+                d->StallTicks = 0u;
+            }
+            d->LastSeenAdvanceCalls = adv_now;
+            KeReleaseSpinLock(&d->RxLock, irql);
+
+            if (kick_q) {
+                if (!was_armed) SnetLogRxDiag(d, "[RX-STALL-KICK]");
+                NetRxQueueNotifyMoreReceivedPacketsAvailable(kick_q);
+                InterlockedIncrement64(&d->RxNotifyCount);
+                InterlockedDecrement(&d->RxNotifyInFlight);
+            }
+            d->DiagTicks++;
+            if (d->DiagTicks >= 12u) { /* ~30s */
+                d->DiagTicks = 0u;
+                if (InterlockedCompareExchange(&d->MbimOpen, 0, 0)) {
+                    SnetLogRxDiag(d, "[RX-DIAG]");
                 }
             }
             SnetLogFlush(d);
@@ -1215,6 +1406,40 @@ static VOID SnetTxQueueCancel(NETPACKETQUEUE TxQueue)
     fr->BeginIndex = fr->EndIndex;
 }
 
+static VOID SnetRxQueueStart(NETPACKETQUEUE RxQueue)
+{
+    SNET_QUEUE_CTX *qc = SnetGetQueueCtx(RxQueue);
+    SNET_DEVICE_CTX *d = qc->Dev;
+    KIRQL irql;
+    KeAcquireSpinLock(&d->RxLock, &irql);
+    d->RxHead = 0u;
+    d->RxTail = 0u;
+    d->RxQueue = RxQueue;
+    d->RxQueueActive = TRUE;
+    d->RxNotifyEnabled = FALSE;
+    d->StallTicks = 0u;
+    KeReleaseSpinLock(&d->RxLock, irql);
+    SnetLogRxDiag(d, "[RX-START]");
+}
+
+static VOID SnetRxQueueStop(NETPACKETQUEUE RxQueue)
+{
+    SNET_QUEUE_CTX *qc = SnetGetQueueCtx(RxQueue);
+    SNET_DEVICE_CTX *d = qc->Dev;
+    KIRQL irql;
+    KeAcquireSpinLock(&d->RxLock, &irql);
+    if (d->RxQueue == RxQueue) {
+        d->RxQueueActive = FALSE;
+        d->RxNotifyEnabled = FALSE;
+        d->RxQueue = NULL;
+    }
+    KeReleaseSpinLock(&d->RxLock, irql);
+    while (InterlockedCompareExchange(&d->RxNotifyInFlight, 0, 0) > 0) {
+        YieldProcessor();
+    }
+    SnetLogRxDiag(d, "[RX-STOP]");
+}
+
 static VOID SnetRxQueueAdvance(NETPACKETQUEUE RxQueue)
 {
     SNET_QUEUE_CTX *qc = SnetGetQueueCtx(RxQueue);
@@ -1222,14 +1447,21 @@ static VOID SnetRxQueueAdvance(NETPACKETQUEUE RxQueue)
     NET_RING *pr = NetRingCollectionGetPacketRing(qc->Rings);
     NET_RING *fr = NetRingCollectionGetFragmentRing(qc->Rings);
 
+    InterlockedIncrement64(&d->RxAdvanceCalls);
+
     UINT32 pi = pr->BeginIndex;
     UINT32 fi = fr->BeginIndex;
 
     while (pi != pr->EndIndex && fi != fr->EndIndex) {
         uint32_t plen = 0u;
+        int popped = 0;
         NET_FRAGMENT *frag = NetRingGetFragmentAtIndex(fr, fi);
         NET_FRAGMENT_VIRTUAL_ADDRESS *va = NetExtensionGetFragmentVirtualAddress(&qc->VaExt, fi);
-        if (!va || !va->VirtualAddress || frag->Capacity < 20u) break;
+        if (frag->Capacity > d->RxMaxFragCap) d->RxMaxFragCap = (ULONG)frag->Capacity;
+        if (!va || !va->VirtualAddress || frag->Capacity < 20u) {
+            InterlockedIncrement64(&d->RxBadFragCount);
+            break;
+        }
 
         KIRQL irql;
         KeAcquireSpinLock(&d->RxLock, &irql);
@@ -1238,11 +1470,15 @@ static VOID SnetRxQueueAdvance(NETPACKETQUEUE RxQueue)
             if (src->len <= frag->Capacity) {
                 memcpy(va->VirtualAddress, src->data, src->len);
                 plen = src->len;
+            } else {
+                InterlockedIncrement64(&d->RxOversizeDrops);
             }
             d->RxTail = (d->RxTail + 1u) % SNET_RX_RING_CAP;
+            popped = 1;
         }
         KeReleaseSpinLock(&d->RxLock, irql);
-        if (plen == 0u) break;
+        if (!popped) break;
+        if (plen == 0u) continue;
 
         uint8_t ver = (((const uint8_t *)va->VirtualAddress)[0] >> 4) & 0x0Fu;
         frag->Offset = 0;
@@ -1257,6 +1493,7 @@ static VOID SnetRxQueueAdvance(NETPACKETQUEUE RxQueue)
                                              : NetPacketLayer3TypeIPv4UnspecifiedOptions;
         pkt->Layout.Layer4Type = NetPacketLayer4TypeUnspecified;
 
+        InterlockedIncrement64(&d->RxDelivered);
         pi = NetRingIncrementIndex(pr, pi);
         fi = NetRingIncrementIndex(fr, fi);
     }
@@ -1269,14 +1506,26 @@ static VOID SnetRxQueueSetNotification(NETPACKETQUEUE RxQueue, BOOLEAN Enabled)
 {
     SNET_QUEUE_CTX *qc = SnetGetQueueCtx(RxQueue);
     SNET_DEVICE_CTX *d = qc->Dev;
-    BOOLEAN has_more = FALSE;
+    NETPACKETQUEUE notify_q = NULL;
     KIRQL irql;
     KeAcquireSpinLock(&d->RxLock, &irql);
-    d->RxNotifyEnabled = Enabled;
-    has_more = (d->RxTail != d->RxHead);
+    if (d->RxQueue == RxQueue && d->RxQueueActive) {
+        if (Enabled && d->RxTail != d->RxHead) {
+            /* Packet already buffered when NetAdapterCx went idle: consume edge immediately */
+            d->RxNotifyEnabled = FALSE;
+            notify_q = RxQueue;
+            InterlockedIncrement(&d->RxNotifyInFlight);
+        } else {
+            d->RxNotifyEnabled = Enabled;
+        }
+    } else {
+        d->RxNotifyEnabled = FALSE;
+    }
     KeReleaseSpinLock(&d->RxLock, irql);
-    if (Enabled && has_more) {
-        NetRxQueueNotifyMoreReceivedPacketsAvailable(RxQueue);
+    if (notify_q) {
+        NetRxQueueNotifyMoreReceivedPacketsAvailable(notify_q);
+        InterlockedIncrement64(&d->RxNotifyCount);
+        InterlockedDecrement(&d->RxNotifyInFlight);
     }
 }
 
@@ -1287,10 +1536,16 @@ static VOID SnetRxQueueCancel(NETPACKETQUEUE RxQueue)
     KIRQL irql;
     KeAcquireSpinLock(&d->RxLock, &irql);
     if (d->RxQueue == RxQueue) {
-        d->RxQueue = NULL;
+        d->RxQueueActive = FALSE;
         d->RxNotifyEnabled = FALSE;
+        d->RxQueue = NULL;
     }
+    d->RxHead = 0u;
+    d->RxTail = 0u;
     KeReleaseSpinLock(&d->RxLock, irql);
+    while (InterlockedCompareExchange(&d->RxNotifyInFlight, 0, 0) > 0) {
+        YieldProcessor();
+    }
 
     NET_RING *pr = NetRingCollectionGetPacketRing(qc->Rings);
     NET_RING *fr = NetRingCollectionGetFragmentRing(qc->Rings);
@@ -1300,6 +1555,7 @@ static VOID SnetRxQueueCancel(NETPACKETQUEUE RxQueue)
         pr->BeginIndex = NetRingIncrementIndex(pr, pr->BeginIndex);
     }
     fr->BeginIndex = fr->EndIndex;
+    SnetLogRxDiag(d, "[RX-CANCEL]");
 }
 
 static NTSTATUS SnetCreateTxQueue(NETADAPTER Adapter, NETTXQUEUE_INIT *TxQueueInit)
@@ -1328,6 +1584,8 @@ static NTSTATUS SnetCreateRxQueue(NETADAPTER Adapter, NETRXQUEUE_INIT *RxQueueIn
     SNET_ADAPTER_CTX *ac = SnetGetAdapterCtx(Adapter);
     NET_PACKET_QUEUE_CONFIG cfg;
     NET_PACKET_QUEUE_CONFIG_INIT(&cfg, SnetRxQueueAdvance, SnetRxQueueSetNotification, SnetRxQueueCancel);
+    cfg.EvtStart = SnetRxQueueStart;
+    cfg.EvtStop  = SnetRxQueueStop;
     WDF_OBJECT_ATTRIBUTES attr;
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attr, SNET_QUEUE_CTX);
     NETPACKETQUEUE rxq = NULL;
@@ -1347,8 +1605,10 @@ static NTSTATUS SnetCreateRxQueue(NETADAPTER Adapter, NETRXQUEUE_INIT *RxQueueIn
     ac->Dev->RxHead = 0u;
     ac->Dev->RxTail = 0u;
     ac->Dev->RxQueue = rxq;
-    ac->Dev->RxNotifyEnabled = TRUE;
+    ac->Dev->RxQueueActive = FALSE;
+    ac->Dev->RxNotifyEnabled = FALSE;
     KeReleaseSpinLock(&ac->Dev->RxLock, irql);
+    SnetLogRxDiag(ac->Dev, "[RX-CREATE]");
     return STATUS_SUCCESS;
 }
 
@@ -1393,6 +1653,7 @@ static VOID SnetDeviceCleanup(WDFOBJECT Obj)
 {
     SNET_DEVICE_CTX *d = SnetGetDeviceCtx(Obj);
     InterlockedExchange(&d->Stopping, 1);
+    SnetDetachModem(d);
     KeSetEvent(&d->StopEvent, IO_NO_INCREMENT, FALSE);
 
     if (d->WorkerThread) {
@@ -1403,6 +1664,10 @@ static VOID SnetDeviceCleanup(WDFOBJECT Obj)
         d->WorkerThread = NULL;
     }
 
+    while (InterlockedCompareExchange(&d->RxNotifyInFlight, 0, 0) > 0) {
+        YieldProcessor();
+    }
+
     KIRQL irql;
     MBBREQUEST pend = NULL;
     KeAcquireSpinLock(&d->RspLock, &irql);
@@ -1410,8 +1675,6 @@ static VOID SnetDeviceCleanup(WDFOBJECT Obj)
     d->PendingRxReq = NULL;
     KeReleaseSpinLock(&d->RspLock, irql);
     if (pend) MbbRequestCompleteWithInformation(pend, STATUS_CANCELLED, 0);
-
-    SnetDetachModem(d);
     if (d->RxRing) { ExFreePoolWithTag(d->RxRing, TAG_SNET); d->RxRing = NULL; }
     if (d->CmdQ)   { ExFreePoolWithTag(d->CmdQ, TAG_SNET); d->CmdQ = NULL; }
     if (d->RspQ)   { ExFreePoolWithTag(d->RspQ, TAG_SNET); d->RspQ = NULL; }
@@ -1473,7 +1736,7 @@ static NTSTATUS SnetDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     ObReferenceObjectByHandle(th, THREAD_ALL_ACCESS, *PsThreadType, KernelMode, (PVOID *)&d->WorkerThread, NULL);
     ZwClose(th);
 
-    SnetLogStr(d, "=== SocratesNet MBBCx 1.0 + NetAdapterCx 2.4 + MBIMEx 2.0 START ===\r\n");
+    SnetLogStr(d, "=== SocratesNet MBBCx 1.0 + NetAdapterCx 2.4 + MBIMEx 2.0 v3.0.2.0 START ===\r\n");
     SnetLogFlush(d);
     return STATUS_SUCCESS;
 }

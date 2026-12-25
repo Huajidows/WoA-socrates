@@ -29,6 +29,7 @@
 
 /* UIM read-only GET message IDs */
 #define RADIO_UIM_GET_CARD_STATUS       0x002Fu
+#define RADIO_UIM_GET_SLOTS_STATUS      0x0047u
 
 /* NAS read-only GET message IDs */
 #define RADIO_NAS_GET_SERVING_SYSTEM    0x0024u
@@ -56,6 +57,13 @@ typedef struct {
     uint8_t num_slots;
     radio_uim_slot_info slots[4];
 } radio_uim_card_status;
+
+typedef struct {
+    uint8_t  num_slots;
+    uint32_t slot_present_mask; /* bit0=slot1 present, bit1=slot2 present */
+    uint32_t slot_carrier_mask; /* bit0=slot1 populated, bit1=slot2 populated */
+    char     slot_carrier[2][16]; /* Zero-PII ASCII: CMCC/CUCC/CTCC/CBN/ABSENT/UNKNOWN */
+} radio_uim_slots_carriers;
 
 typedef struct {
     uint8_t  reg_state;      /* 0=NOT_REG, 1=REG, 2=SEARCHING, 3=DENIED, 4=UNKNOWN */
@@ -303,6 +311,99 @@ static inline int radio_qmi_parse_nas_signal(const uint8_t *msg, size_t len,
         out->wcdma_rssi = (int8_t)p[0];
     }
     return (out->has_lte || out->has_nr5g || out->has_gsm || out->has_wcdma) ? 1 : 0;
+}
+
+static inline uint32_t radio_qmi_le32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static inline void radio_qmi_copy_carrier(char dst[16], const char *src)
+{
+    size_t i = 0u;
+    for (; i < 15u && src[i] != '\0'; ++i) dst[i] = src[i];
+    for (; i < 16u; ++i) dst[i] = '\0';
+}
+
+/*
+ * Map ONLY the first 3 swapped-nibble BCD bytes (6-digit ITU-T E.118 IIN) of an
+ * ICCID to a fixed sanitized ASCII carrier token. Never reads past byte 2 and
+ * never copies or logs raw ICCID digits (Zero-PII).
+ */
+static inline const char *radio_qmi_map_iin3_bcd(const uint8_t b[3])
+{
+    uint8_t d[6];
+    for (uint32_t i = 0u; i < 3u; ++i) {
+        d[2u * i + 0u] = (uint8_t)(b[i] & 0x0Fu);
+        d[2u * i + 1u] = (uint8_t)((b[i] >> 4) & 0x0Fu);
+    }
+    for (uint32_t i = 0u; i < 6u; ++i) {
+        if (d[i] > 9u) return "UNKNOWN";
+    }
+    uint32_t iin = (uint32_t)d[0] * 100000u + (uint32_t)d[1] * 10000u +
+                   (uint32_t)d[2] * 1000u   + (uint32_t)d[3] * 100u +
+                   (uint32_t)d[4] * 10u     + (uint32_t)d[5];
+    switch (iin) {
+    case 898600u: case 898602u: case 898604u: case 898607u: case 898608u:
+        return "CMCC";
+    case 898601u: case 898606u: case 898609u:
+        return "CUCC";
+    case 898603u: case 898605u: case 898611u:
+        return "CTCC";
+    case 898615u:
+        return "CBN";
+    default:
+        return "UNKNOWN";
+    }
+}
+
+/*
+ * Parse UIM_GET_SLOTS_STATUS (0x0047) TLV 0x10 (Physical Slot Status) into
+ * sanitized per-slot carrier codes without retaining any ICCID bytes.
+ */
+static inline int radio_qmi_parse_uim_slots_carriers(const uint8_t *msg, size_t len,
+                                                     radio_uim_slots_carriers *out)
+{
+    if (!out) return 0;
+    memset(out, 0, sizeof(*out));
+    uint16_t slen = 0u;
+    const uint8_t *p = radio_qmi_find_tlv(msg, len, 0x10u, &slen);
+    if (!p || slen < 1u) return 0;
+
+    uint8_t nslots = p[0];
+    size_t pos = 1u;
+    out->num_slots = nslots;
+    for (uint8_t s = 0u; s < nslots; ++s) {
+        if (pos + 10u > (size_t)slen) return 0;
+        uint32_t card_st = radio_qmi_le32(p + pos + 0u); /* 0=UNK, 1=ABSENT, 2=PRESENT */
+        uint32_t slot_st = radio_qmi_le32(p + pos + 4u); /* 0=INACTIVE, 1=ACTIVE */
+        uint8_t  log_sl  = p[pos + 8u];                  /* 1-based logical slot when active */
+        uint8_t  ic_len  = p[pos + 9u];
+        pos += 10u;
+        if (pos + (size_t)ic_len > (size_t)slen) return 0;
+
+        uint32_t idx = (slot_st == 1u && (log_sl == 1u || log_sl == 2u))
+                           ? (uint32_t)(log_sl - 1u)
+                           : (uint32_t)s;
+        if (idx < 2u) {
+            out->slot_carrier_mask |= (1u << idx);
+            if (card_st == 1u) {
+                radio_qmi_copy_carrier(out->slot_carrier[idx], "ABSENT");
+            } else if (card_st == 2u) {
+                out->slot_present_mask |= (1u << idx);
+                if (ic_len >= 3u) {
+                    radio_qmi_copy_carrier(out->slot_carrier[idx], radio_qmi_map_iin3_bcd(p + pos));
+                } else {
+                    radio_qmi_copy_carrier(out->slot_carrier[idx], "UNKNOWN");
+                }
+            } else {
+                radio_qmi_copy_carrier(out->slot_carrier[idx], "UNKNOWN");
+            }
+        }
+        pos += (size_t)ic_len;
+    }
+    return (out->slot_carrier_mask != 0u) ? 1 : 0;
 }
 
 #endif /* SOCRATES_RADIO_QMI_RO_H */

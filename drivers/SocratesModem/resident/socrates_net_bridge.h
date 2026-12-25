@@ -10,7 +10,7 @@
 #include <stdint.h>
 
 #define SOCRATES_NET_CALLBACK_NAME  L"\\Callback\\SocratesModemNet"
-#define SOCRATES_NET_BRIDGE_MAGIC   0x534E4557u /* 'SNEW' v3 with dual-SIM slot control */
+#define SOCRATES_NET_BRIDGE_MAGIC   0x534E4558u /* 'SNEX' v4 with per-slot zero-PII carrier */
 
 #define SOCRATES_NET_OP_ATTACH      1u /* SocratesNet -> SocratesModem: attach & query TX/CTRL fn */
 #define SOCRATES_NET_OP_DETACH      2u /* SocratesNet -> SocratesModem: detach RX fn */
@@ -48,6 +48,7 @@ typedef struct _SOCRATES_WWAN_STATE {
     uint32_t active_slot_idx;/* 0 = SIM 1, 1 = SIM 2 (IN for SELECT_SLOT, OUT for QUERY) */
     uint32_t slot_present[2];/* 1 if SIM physically present in slot 0 / slot 1 */
     uint32_t slot_ready[2];  /* 1 if USIM present & app detected/ready in slot 0 / slot 1 */
+    char     slot_carrier[2][16]; /* Zero-PII ASCII: "CMCC"/"CUCC"/"CTCC"/"CBN"/"ABSENT"/"UNKNOWN" */
 } SOCRATES_WWAN_STATE;
 
 /* Returns 1 on TX queued, 0 on drop/not-ready. Safe at IRQL <= DISPATCH_LEVEL. */

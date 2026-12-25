@@ -10,7 +10,11 @@
  *   - Real-time kernel pump thread with decoupled 8KB ADSP DMA staging ring, D-cache PoC clean, and period KEVENTs
  */
 #include <ntddk.h>
+#include <wdmsec.h>
 #include "qcom_aud_hw.h"
+#include "socrates_charge_ctrl.h"
+
+NTSYSAPI BOOLEAN NTAPI SeTokenIsAdmin(PACCESS_TOKEN Token);
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
@@ -76,6 +80,7 @@ extern VOID  QcomCleanCacheRange(const VOID *Addr, SIZE_T Len);
 #define IPCC_RECV_DISABLE_OFF   0x018U
 #define IPCC_RECV_CLEAR_OFF     0x01CU
 #define IPCC_RECV_NONE          0xFFFFFFFFU
+#define IPCC_CLIENT_MPSS        2U
 #define IPCC_CLIENT_LPASS       3U
 #define IPCC_SIGNAL_GLINK       0U
 #define IPCC_SIGNAL_SMP2P       2U
@@ -457,6 +462,47 @@ static ULONG QcomAudReadRegDword(PCWSTR ValName, ULONG DefaultVal) {
     }
     ZwClose(hk);
     return val;
+}
+
+static NTSTATUS QcomAudWriteRegDword(PCWSTR ValName, ULONG Value) {
+    UNICODE_STRING uk, uv;
+    OBJECT_ATTRIBUTES oa;
+    HANDLE hk = NULL;
+    ULONG disp = 0U;
+
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL || !ValName) {
+        return STATUS_INVALID_PARAMETER;
+    }
+#if SOCRATES_ADSP_ONLY
+    RtlInitUnicodeString(&uk, L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\SocratesAdsp\\Parameters");
+#else
+    RtlInitUnicodeString(&uk, L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\QcomAudio\\Parameters");
+#endif
+    InitializeObjectAttributes(&oa, &uk, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    NTSTATUS st = ZwCreateKey(&hk, KEY_WRITE, &oa, 0U, NULL, REG_OPTION_NON_VOLATILE, &disp);
+    if (!NT_SUCCESS(st)) {
+        return st;
+    }
+    RtlInitUnicodeString(&uv, ValName);
+    st = ZwSetValueKey(hk, &uv, 0U, REG_DWORD, &Value, sizeof(ULONG));
+    ZwClose(hk);
+    return st;
+}
+
+static BOOLEAN QcomAudCallerIsAdminOrSystem(PIRP Irp) {
+    if (Irp && Irp->RequestorMode == KernelMode) return TRUE;
+    SECURITY_SUBJECT_CONTEXT sc;
+    SeCaptureSubjectContext(&sc);
+    SeLockSubjectContext(&sc);
+    PACCESS_TOKEN tok = sc.ClientToken ? sc.ClientToken : sc.PrimaryToken;
+    BOOLEAN ok = tok ? SeTokenIsAdmin(tok) : FALSE;
+    SeUnlockSubjectContext(&sc);
+    SeReleaseSubjectContext(&sc);
+    if (!ok) {
+        LUID tcb = { 7U /* SE_TCB_PRIVILEGE */, 0 };
+        ok = SeSinglePrivilegeCheck(tcb, UserMode);
+    }
+    return ok;
 }
 
 static volatile uint8_t *MapIo(uint64_t pa, SIZE_T sz) {
@@ -841,6 +887,16 @@ struct _QCOM_AUD_HW {
     ULONG               FgInitDelayMs;
     ULONG               ChargeLimitPct;
     ULONG               FreePpsEnable;
+    volatile LONG       ChargePolicyPending;
+    volatile LONG       TargetChargeLimitPct;
+    volatile LONG       TargetFreePpsEnable;
+    volatile LONG       TargetForceBypass;
+    ULONG               ActiveChargeLimitPct;
+    ULONG               ActiveFreePpsEnable;
+    ULONG               ActiveFreePpsUnlocked;
+    ULONG               ActiveForceBypass;
+    ULONG               ActiveChargeFault;
+    ULONG               ChargeAppliedSeq;
 
     /* Attached WaveRT ring buffer */
     uint8_t            *RingVa;
@@ -971,6 +1027,9 @@ struct _QCOM_AUD_HW {
     KDPC                IpccDpc;
     volatile LONG       IpccIrqCount;
     PCALLBACK_OBJECT    UsbEventPubCb;
+    KDPC                ModemIpccDpc;
+    volatile LONG       ModemIpccMask;
+    PCALLBACK_OBJECT    ModemIpccPubCb;
 };
 
 /* ============================================================================
@@ -4296,6 +4355,8 @@ static const char *const g_QaudFsStrip[] = {
     "readwrite/", "mnt/vendor/persist/", "persist/", "vendor/etc/", "odm/etc/"
 };
 static const WCHAR *const g_QaudFsRoots[] = {
+    L"\\??\\C:\\Windows\\System32\\drivers\\socrates_persist\\",
+    L"\\??\\C:\\Windows\\System32\\drivers\\socrates_adsp\\",
     L"\\??\\C:\\Windows\\System32\\drivers\\sheng_persist\\",
     L"\\??\\C:\\WinSheng\\firmware\\sheng_persist\\"
 };
@@ -4421,11 +4482,11 @@ static void QaudQrtrOnData(void *ctx, uint32_t dstPort, uint32_t srcNode, uint32
             (ev.found_suid.low || ev.found_suid.high)) {
             Hw->AccSuid = ev.found_suid;
             Hw->AccSuidValid = 1U;
-            QcomAudLogFmt("[ACCEL] accel SUID=0x%016llx_%016llx -> enabling STD_SENSOR_CFG 10 Hz\r\n",
+            QcomAudLogFmt("[ACCEL] accel SUID=0x%016llx_%016llx -> enabling STD_SENSOR_CFG 25 Hz\r\n",
                           (unsigned long long)Hw->AccSuid.high, (unsigned long long)Hw->AccSuid.low);
             QcomAudLogFlush();
             uint8_t cfg[96];
-            size_t clen = qsh_pb_encode_std_sensor_cfg(cfg, sizeof(cfg), Hw->AccSuid, 10.0f);
+            size_t clen = qsh_pb_encode_std_sensor_cfg(cfg, sizeof(cfg), Hw->AccSuid, 25.0f);
             if (clen > 0U) {
                 QaudAlsSendPb(Hw, cfg, (uint16_t)clen);
                 Hw->AccEnabled = 1U;
@@ -4440,8 +4501,8 @@ static void QaudQrtrOnData(void *ctx, uint32_t dstPort, uint32_t srcNode, uint32
                 int dy = (int)mg[1] - (int)Hw->AccLastMg[1]; if (dy < 0) dy = -dy;
                 int dz = (int)mg[2] - (int)Hw->AccLastMg[2]; if (dz < 0) dz = -dz;
                 BOOLEAN notify = (!Hw->AccHasLive) || (Hw->AccEvents < 5U) ||
-                                 (dx >= 15 || dy >= 15 || dz >= 15) ||
-                                 ((Hw->AccEvents % 10U) == 0U);
+                                 (dx >= 4 || dy >= 4 || dz >= 4) ||
+                                 ((Hw->AccEvents % 5U) == 0U);
                 Hw->AccEvents++;
                 Hw->AccLastPacked = packed;
                 Hw->AccLastMg[0] = mg[0]; Hw->AccLastMg[1] = mg[1]; Hw->AccLastMg[2] = mg[2];
@@ -5575,7 +5636,7 @@ static VOID QcomAudBattmgrThreadProc(PVOID Context) {
         }
         GlinkPollOnce(&Hw->Glink);
         ServiceIpcrtr(Hw);
-#if !(SOCRATES_ADSP_ONLY || SOCRATES_AUDIO)
+#if !SOCRATES_ADSP_ONLY
         if (reactorStartMs != 0ULL && (BmIoNowMs(Hw) - reactorStartMs) >= 3500ULL) {
             ServiceFastrpc(Hw);
         }
@@ -5636,10 +5697,19 @@ static VOID QcomAudBattmgrThreadProc(PVOID Context) {
             bm_client_init(&cli, &ops);
             bm_reactor_set_ucsi_delay(&cli, Hw->UcsiStartDelayMs);
             bm_reactor_set_fg_init_delay(&cli, Hw->FgInitDelayMs);
-            if (Hw->ChargeLimitPct >= 60U && Hw->ChargeLimitPct <= 95U) {
-                bm_reactor_set_charge_limit(&cli, Hw->ChargeLimitPct);
+            bm_reactor_set_charge_limit(&cli, Hw->ChargeLimitPct);
+            bm_reactor_set_force_bypass(&cli, InterlockedCompareExchange(&Hw->TargetForceBypass, 0, 0) ? 1 : 0);
+            bm_reactor_set_freepps_ex(&cli, Hw->FreePpsEnable != 0U ? 1 : 0, reactorStartMs);
+            {
+                KIRQL irql;
+                KeAcquireSpinLock(&Hw->BattSnapLock, &irql);
+                Hw->ActiveChargeLimitPct = cli.charge_limit_pct;
+                Hw->ActiveFreePpsEnable = cli.freepps_enable ? 1U : 0U;
+                Hw->ActiveFreePpsUnlocked = cli.freepps_unlocked ? 1U : 0U;
+                Hw->ActiveForceBypass = cli.force_bypass ? 1U : 0U;
+                Hw->ActiveChargeFault = cli.smart_chg_faulted ? 1U : 0U;
+                KeReleaseSpinLock(&Hw->BattSnapLock, irql);
             }
-            bm_reactor_set_freepps(&cli, Hw->FreePpsEnable != 0U ? 1 : 0);
             /* Enable Alt-Mode PAN 200ms post-reactor-start (BEFORE UCSI at 1500ms, matching Linux
              * pmic_glink_altmode.c) so cold-boot C2DP cables never miss ADSP PAN notification! */
             bm_reactor_enable_altmode_pan(&cli, 200U, QcomAudOnAltmodeInd, Hw);
@@ -5698,6 +5768,33 @@ static VOID QcomAudBattmgrThreadProc(PVOID Context) {
             bm_reactor_request_refresh(&cli, 0);
         }
 
+        /* 4b. Apply live hot-switched FreePPS / ChargeLimitPct / ForceBypass policy on reactor owner thread */
+        if (InterlockedExchange(&Hw->ChargePolicyPending, 0) != 0) {
+            uint64_t nowPolMs = BmIoNowMs(Hw);
+            ULONG limPct   = (ULONG)InterlockedCompareExchange(&Hw->TargetChargeLimitPct, 0, 0);
+            ULONG ppsEn    = (ULONG)InterlockedCompareExchange(&Hw->TargetFreePpsEnable, 0, 0);
+            ULONG bypassEn = (ULONG)InterlockedCompareExchange(&Hw->TargetForceBypass, 0, 0);
+            if (socrates_charge_limit_valid(limPct) && ppsEn <= 1U) {
+                Hw->ChargeLimitPct = limPct;
+                Hw->FreePpsEnable  = ppsEn;
+                bm_reactor_set_charge_limit(&cli, limPct);
+                bm_reactor_set_force_bypass(&cli, bypassEn ? 1 : 0);
+                bm_reactor_set_freepps_ex(&cli, ppsEn ? 1 : 0, nowPolMs);
+                KIRQL irql;
+                KeAcquireSpinLock(&Hw->BattSnapLock, &irql);
+                Hw->ActiveChargeLimitPct  = cli.charge_limit_pct;
+                Hw->ActiveFreePpsEnable   = cli.freepps_enable ? 1U : 0U;
+                Hw->ActiveFreePpsUnlocked = cli.freepps_unlocked ? 1U : 0U;
+                Hw->ActiveForceBypass     = cli.force_bypass ? 1U : 0U;
+                Hw->ActiveChargeFault     = cli.smart_chg_faulted ? 1U : 0U;
+                Hw->ChargeAppliedSeq++;
+                KeReleaseSpinLock(&Hw->BattSnapLock, irql);
+                QcomAudLogFmt("[CHARGE-CTRL] hot-applied limit=%u%% freepps=%u forceBypass=%u seq=%u\r\n",
+                              limPct, ppsEn, bypassEn ? 1U : 0U, Hw->ChargeAppliedSeq);
+                QcomAudLogFlush();
+            }
+        }
+
         /* 5. Drain all immediately available PMIC GLink packets & advance non-blocking reactor */
         uint32_t waitMs = 5000U;
         for (ULONG burst = 0U; burst < 64U; burst++) {
@@ -5723,6 +5820,16 @@ static VOID QcomAudBattmgrThreadProc(PVOID Context) {
             waitMs = bm_reactor_tick(&cli, &snap, nowMs, dispOff, &snapUpdated);
 
             if (snapUpdated) {
+                {
+                    KIRQL irql;
+                    KeAcquireSpinLock(&Hw->BattSnapLock, &irql);
+                    Hw->ActiveChargeLimitPct  = cli.charge_limit_pct;
+                    Hw->ActiveFreePpsEnable   = cli.freepps_enable ? 1U : 0U;
+                    Hw->ActiveFreePpsUnlocked = cli.freepps_unlocked ? 1U : 0U;
+                    Hw->ActiveForceBypass     = cli.force_bypass ? 1U : 0U;
+                    Hw->ActiveChargeFault     = cli.smart_chg_faulted ? 1U : 0U;
+                    KeReleaseSpinLock(&Hw->BattSnapLock, irql);
+                }
                 PublishBattSnapshot(Hw, &snap);
                 pollTicks++;
                 BOOLEAN isFirst = (pollTicks == 1U);
@@ -5758,9 +5865,9 @@ static VOID QcomAudBattmgrThreadProc(PVOID Context) {
                     BOOLEAN doBattLog = isFirst;
 #endif
                     if (doBattLog) {
-                        QcomAudLogFmt("[BATTMGR] %ssoc=%u%% fg1=%u/%u fg2=%u/%u mv=%u ma=%d T=%d.%02dC st=%u usb=%u rtype=%u pmax=%uW uv=%u ui=%u ulim=%u ut=%u/%u moist=%u/%u susp=%u hlth=%u soh=%u schg=%u inh=%u pdo2=%08x svid=%04x bq=%u/%u+%u auth=%u/%u pdv=%u fast=%u ucsi=%u/%u/%u\r\n",
+                        QcomAudLogFmt("[BATTMGR] %ssoc=%u%% (raw_cap=%u%% des=%u full=%u tte=%us) fg1=%u/%u fg2=%u/%u mv=%u ma=%d T=%d.%02dC st=%u usb=%u rtype=%u pmax=%uW uv=%u ui=%u ulim=%u ut=%u/%u moist=%u/%u susp=%u hlth=%u soh=%u schg=%u inh=%u pdo2=%08x svid=%04x bq=%u/%u+%u auth=%u/%u pdv=%u fast=%u ucsi=%u/%u/%u\r\n",
                                       isFirst ? "INIT " : "",
-                                      snap.Percent, snap.Fg1RmMah, snap.Fg1FccMah, snap.Fg2RmMah, snap.Fg2FccMah,
+                                      snap.Percent, (unsigned)(cli.refresh_cap_x100 / 100U), snap.DesignMah, snap.FullMah, snap.TimeToEmptySec, snap.Fg1RmMah, snap.Fg1FccMah, snap.Fg2RmMah, snap.Fg2FccMah,
                                       snap.VoltageMv, snap.CurrentMa, snap.TempC_x100 / 100,
                                       (snap.TempC_x100 >= 0 ? snap.TempC_x100 : -snap.TempC_x100) % 100,
                                       snap.BattStatus, snap.UsbOnline, snap.RealType, snap.PowerMaxW,
@@ -5993,6 +6100,19 @@ static VOID QcomAudIpccDpc(PKDPC Dpc, PVOID DeferredContext, PVOID SystemArgumen
     }
 }
 
+static KDEFERRED_ROUTINE QcomAudModemIpccDpc;
+static VOID QcomAudModemIpccDpc(PKDPC Dpc, PVOID DeferredContext, PVOID SystemArgument1, PVOID SystemArgument2) {
+    UNREFERENCED_PARAMETER(Dpc);
+    UNREFERENCED_PARAMETER(SystemArgument1);
+    UNREFERENCED_PARAMETER(SystemArgument2);
+    QCOM_AUD_HW *Hw = (QCOM_AUD_HW *)DeferredContext;
+    if (!Hw) return;
+    LONG mask = InterlockedExchange(&Hw->ModemIpccMask, 0L);
+    if (mask != 0L && Hw->ModemIpccPubCb) {
+        ExNotifyCallback(Hw->ModemIpccPubCb, (PVOID)(ULONG_PTR)(ULONG)mask, NULL);
+    }
+}
+
 static KSERVICE_ROUTINE QcomAudIpccIsr;
 static BOOLEAN QcomAudIpccIsr(PKINTERRUPT Interrupt, PVOID ServiceContext) {
     UNREFERENCED_PARAMETER(Interrupt);
@@ -6001,6 +6121,7 @@ static BOOLEAN QcomAudIpccIsr(PKINTERRUPT Interrupt, PVOID ServiceContext) {
 
     BOOLEAN claimed = FALSE;
     BOOLEAN lpassHit = FALSE;
+    BOOLEAN mpssHit = FALSE;
     for (ULONG n = 0U; n < 32U; n++) {
         uint32_t id = Rd32(Hw->IpccIrqVa, IPCC_RECV_ID_OFF);
         if (id == IPCC_RECV_NONE) break;
@@ -6009,11 +6130,20 @@ static BOOLEAN QcomAudIpccIsr(PKINTERRUPT Interrupt, PVOID ServiceContext) {
         if (id == IPCC_MAKE_ID(IPCC_CLIENT_LPASS, IPCC_SIGNAL_GLINK) ||
             id == IPCC_MAKE_ID(IPCC_CLIENT_LPASS, IPCC_SIGNAL_SMP2P)) {
             lpassHit = TRUE;
+        } else if (id == IPCC_MAKE_ID(IPCC_CLIENT_MPSS, IPCC_SIGNAL_GLINK)) {
+            InterlockedOr(&Hw->ModemIpccMask, 1L);
+            mpssHit = TRUE;
+        } else if (id == IPCC_MAKE_ID(IPCC_CLIENT_MPSS, IPCC_SIGNAL_SMP2P)) {
+            InterlockedOr(&Hw->ModemIpccMask, 2L);
+            mpssHit = TRUE;
         }
     }
     if (lpassHit) {
         InterlockedIncrement(&Hw->IpccIrqCount);
         KeInsertQueueDpc(&Hw->IpccDpc, NULL, NULL);
+    }
+    if (mpssHit) {
+        KeInsertQueueDpc(&Hw->ModemIpccDpc, NULL, NULL);
     }
     return claimed;
 }
@@ -6042,6 +6172,7 @@ NTSTATUS QcomAudHwAttachIpccIrq(QCOM_AUD_HW *Hw, PCM_PARTIAL_RESOURCE_DESCRIPTOR
     }
 
     KeInitializeDpc(&Hw->IpccDpc, QcomAudIpccDpc, Hw);
+    KeInitializeDpc(&Hw->ModemIpccDpc, QcomAudModemIpccDpc, Hw);
     KINTERRUPT_MODE mode = (IrqDesc->Flags & CM_RESOURCE_INTERRUPT_LATCHED) ? Latched : LevelSensitive;
     BOOLEAN share = (IrqDesc->ShareDisposition == CmResourceShareShared) ? TRUE : FALSE;
     NTSTATUS st = IoConnectInterrupt(
@@ -6059,7 +6190,9 @@ NTSTATUS QcomAudHwAttachIpccIrq(QCOM_AUD_HW *Hw, PCM_PARTIAL_RESOURCE_DESCRIPTOR
     if (NT_SUCCESS(st) && Hw->IpccIrqObj) {
         Wr32(Hw->IpccIrqVa, IPCC_RECV_ENABLE_OFF, IPCC_MAKE_ID(IPCC_CLIENT_LPASS, IPCC_SIGNAL_GLINK));
         Wr32(Hw->IpccIrqVa, IPCC_RECV_ENABLE_OFF, IPCC_MAKE_ID(IPCC_CLIENT_LPASS, IPCC_SIGNAL_SMP2P));
-        QcomAudLogFmt("[IPCC] LPASS GLink+SMP2P IRQ connected vec=0x%x lvl=%u mode=%u share=%u\r\n",
+        Wr32(Hw->IpccIrqVa, IPCC_RECV_ENABLE_OFF, IPCC_MAKE_ID(IPCC_CLIENT_MPSS, IPCC_SIGNAL_GLINK));
+        Wr32(Hw->IpccIrqVa, IPCC_RECV_ENABLE_OFF, IPCC_MAKE_ID(IPCC_CLIENT_MPSS, IPCC_SIGNAL_SMP2P));
+        QcomAudLogFmt("[IPCC] LPASS+MPSS GLink+SMP2P IRQ connected vec=0x%x lvl=%u mode=%u share=%u\r\n",
                       IrqDesc->u.Interrupt.Vector, (ULONG)IrqDesc->u.Interrupt.Level,
                       (ULONG)mode, (ULONG)share);
     } else {
@@ -6076,7 +6209,7 @@ NTSTATUS QcomAudHwCreate(QCOM_AUD_HW **OutHw) {
         KeInitializeSpinLock(&g_logLock);
         g_logLockInit = TRUE;
     }
-    QcomAudLogFmt("=== QcomAudio.sys v2.3.6.0 starting (Power-Opt IPCC LPASS IRQ + Adaptive Pump + WinShengUsbEvent + PenTelemetry + Linux-1:1 CS35L43 + Full-Duplex Refcounted SMMU/LPASS_CORE + DP Alt-Mode PAN IPC + WCD9380 Mic + SMMU FastRPC + QSH ALS+Accel + SC8581 KBD 0xe4 + AudioReach + UCSI 6.5.4 + Battmgr v2 + MiPPS 120W) ===\r\n");
+    QcomAudLogFmt("=== QcomAudio.sys v2.5.2.0 starting (SocratesCharge ForceBypass + CleanupFix + Hot-Switch + Telemetry + Power-Opt IPCC LPASS IRQ + Adaptive Pump + WinShengUsbEvent + PenTelemetry + Linux-1:1 CS35L43 + Full-Duplex Refcounted SMMU/LPASS_CORE + DP Alt-Mode PAN IPC + WCD9380 Mic + SMMU FastRPC + QSH ALS+Accel + SC8581 KBD 0xe4 + AudioReach + UCSI 6.5.4 + Battmgr v2 + MiPPS 120W) ===\r\n");
     QcomAudLogFlush();
 
     QCOM_AUD_HW *hw = (QCOM_AUD_HW *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(QCOM_AUD_HW), QCOM_AUDIO_TAG);
@@ -6133,8 +6266,22 @@ NTSTATUS QcomAudHwCreate(QCOM_AUD_HW **OutHw) {
     hw->InspectSpkProtFw = QcomAudReadRegDword(L"InspectSpkProtFw", 0U);
     hw->UcsiStartDelayMs = QcomAudReadRegDword(L"UcsiStartDelayMs", 1500U);
     hw->FgInitDelayMs    = QcomAudReadRegDword(L"FgInitDelayMs", 2500U);
-    hw->ChargeLimitPct   = QcomAudReadRegDword(L"ChargeLimitPct", 0U);
-    hw->FreePpsEnable    = QcomAudReadRegDword(L"FreePpsEnable", 1U);
+    {
+        ULONG rawLim = QcomAudReadRegDword(L"ChargeLimitPct", 0U);
+        ULONG rawPps = QcomAudReadRegDword(L"FreePpsEnable", 1U);
+        if (!socrates_charge_limit_valid(rawLim)) {
+            QcomAudLogFmt("[CHARGE-CTRL] WARN: invalid ChargeLimitPct=%u in registry -> fallback 0\r\n", rawLim);
+            hw->ChargeLimitPct    = 0U;
+            hw->ActiveChargeFault = 1U;
+        } else {
+            hw->ChargeLimitPct = rawLim;
+        }
+        hw->FreePpsEnable        = (rawPps != 0U) ? 1U : 0U;
+        hw->TargetChargeLimitPct = (LONG)hw->ChargeLimitPct;
+        hw->TargetFreePpsEnable  = (LONG)hw->FreePpsEnable;
+        hw->ActiveChargeLimitPct = hw->ChargeLimitPct;
+        hw->ActiveFreePpsEnable  = hw->FreePpsEnable;
+    }
     QcomAudLogFmt("[HW] Params: CaptureProbeMode=%u InspectSpkProtFw=%u UcsiStartDelayMs=%u FgInitDelayMs=%u ChargeLimitPct=%u FreePpsEnable=%u\r\n",
                  hw->CaptureProbeMode, hw->InspectSpkProtFw,
                  hw->UcsiStartDelayMs, hw->FgInitDelayMs, hw->ChargeLimitPct, hw->FreePpsEnable);
@@ -6394,6 +6541,13 @@ NTSTATUS QcomAudHwCreate(QCOM_AUD_HW **OutHw) {
         InitializeObjectAttributes(&oaUsbEv, &uUsbEv, OBJ_CASE_INSENSITIVE | OBJ_PERMANENT, NULL, NULL);
         (void)ExCreateCallback(&hw->UsbEventPubCb, &oaUsbEv, TRUE, TRUE);
 
+        /* Shared IPCC MPSS GLINK/SMP2P publisher -> SocratesModem (\\Callback\\SocratesModemIpcc) */
+        UNICODE_STRING uModemIpcc;
+        OBJECT_ATTRIBUTES oaModemIpcc;
+        RtlInitUnicodeString(&uModemIpcc, L"\\Callback\\SocratesModemIpcc");
+        InitializeObjectAttributes(&oaModemIpcc, &uModemIpcc, OBJ_CASE_INSENSITIVE | OBJ_PERMANENT, NULL, NULL);
+        (void)ExCreateCallback(&hw->ModemIpccPubCb, &oaModemIpcc, TRUE, TRUE);
+
         (void)PoRegisterPowerSettingCallback(NULL, &kQcomAudGuidConsoleDisplayState,
                                              QcomAudDispPowerCb, hw, &hw->DispPowerReg);
     }
@@ -6439,6 +6593,7 @@ NTSTATUS QcomAudHwCreate(QCOM_AUD_HW **OutHw) {
 VOID QcomAudHwDestroy(QCOM_AUD_HW *Hw) {
     if (!Hw) return;
     QcomAudLogFmt("[HW] QcomAudHwDestroy begin\r\n");
+    QcomAudChargeCleanupDevice();
 
 #if !SOCRATES_ADSP_ONLY
     QcomAudHwStopStream(Hw, TRUE);
@@ -6448,6 +6603,8 @@ VOID QcomAudHwDestroy(QCOM_AUD_HW *Hw) {
     if (Hw->IpccIrqVa) {
         Wr32(Hw->IpccIrqVa, IPCC_RECV_DISABLE_OFF, IPCC_MAKE_ID(IPCC_CLIENT_LPASS, IPCC_SIGNAL_GLINK));
         Wr32(Hw->IpccIrqVa, IPCC_RECV_DISABLE_OFF, IPCC_MAKE_ID(IPCC_CLIENT_LPASS, IPCC_SIGNAL_SMP2P));
+        Wr32(Hw->IpccIrqVa, IPCC_RECV_DISABLE_OFF, IPCC_MAKE_ID(IPCC_CLIENT_MPSS, IPCC_SIGNAL_GLINK));
+        Wr32(Hw->IpccIrqVa, IPCC_RECV_DISABLE_OFF, IPCC_MAKE_ID(IPCC_CLIENT_MPSS, IPCC_SIGNAL_SMP2P));
     }
     if (Hw->IpccIrqObj) {
         IoDisconnectInterrupt(Hw->IpccIrqObj);
@@ -6502,6 +6659,10 @@ VOID QcomAudHwDestroy(QCOM_AUD_HW *Hw) {
     if (Hw->UsbEventPubCb) {
         ObDereferenceObject(Hw->UsbEventPubCb);
         Hw->UsbEventPubCb = NULL;
+    }
+    if (Hw->ModemIpccPubCb) {
+        ObDereferenceObject(Hw->ModemIpccPubCb);
+        Hw->ModemIpccPubCb = NULL;
     }
     if (Hw->AlsReqCb) {
         ObDereferenceObject(Hw->AlsReqCb);
@@ -7765,4 +7926,260 @@ VOID QcomAudHwCapSetMute(QCOM_AUD_HW *Hw, LONG Channel, BOOLEAN Muted) {
         qcom_mic_set_mute(&Hw->Mic, Channel, Muted ? 1U : 0U);
     }
     UnlockMutex(&Hw->CtrlLock);
+}
+
+/* ============================================================================
+ * Secure Side-Channel Charging Control Device (\\.\SocratesCharge)
+ * ========================================================================== */
+static PDEVICE_OBJECT volatile g_ChargeDevObj = NULL;
+static QCOM_AUD_HW *volatile   g_ChargeHw     = NULL;
+static UNICODE_STRING          g_ChargeSymLink;
+static BOOLEAN                 g_ChargeSymLinked = FALSE;
+
+/* {A4B8E710-3C5D-4E2A-9F1B-8550C4A9E001} */
+static const GUID g_SocratesChargeClassGuid = {
+    0xA4B8E710U, 0x3C5DU, 0x4E2AU, { 0x9FU, 0x1BU, 0x85U, 0x50U, 0xC4U, 0xA9U, 0xE0U, 0x01U }
+};
+
+PDEVICE_OBJECT QcomAudGetChargeDevObj(VOID) {
+    return (PDEVICE_OBJECT)InterlockedCompareExchangePointer((PVOID volatile *)&g_ChargeDevObj, NULL, NULL);
+}
+
+NTSTATUS QcomAudChargeInitDevice(PDRIVER_OBJECT DriverObject, QCOM_AUD_HW *Hw) {
+    if (!DriverObject || !Hw) return STATUS_INVALID_PARAMETER;
+    if (QcomAudGetChargeDevObj() != NULL) {
+        InterlockedExchangePointer((PVOID volatile *)&g_ChargeHw, Hw);
+        return STATUS_SUCCESS;
+    }
+
+    UNICODE_STRING devName, sddl;
+    RtlInitUnicodeString(&devName, SOCRATES_CHARGE_DEV_NAME);
+    RtlInitUnicodeString(&g_ChargeSymLink, SOCRATES_CHARGE_SYMLINK);
+    RtlInitUnicodeString(&sddl, SOCRATES_CHARGE_SDDL);
+
+    PDEVICE_OBJECT devObj = NULL;
+    NTSTATUS st = IoCreateDeviceSecure(
+        DriverObject,
+        0U,
+        &devName,
+        FILE_DEVICE_UNKNOWN,
+        FILE_DEVICE_SECURE_OPEN,
+        FALSE,
+        &sddl,
+        &g_SocratesChargeClassGuid,
+        &devObj);
+    if (!NT_SUCCESS(st) || !devObj) {
+        QcomAudLogFmt("[CHARGE-CTRL] IoCreateDeviceSecure failed st=0x%08x\r\n", st);
+        QcomAudLogFlush();
+        return st;
+    }
+
+    st = IoCreateSymbolicLink(&g_ChargeSymLink, &devName);
+    if (!NT_SUCCESS(st)) {
+        QcomAudLogFmt("[CHARGE-CTRL] IoCreateSymbolicLink failed st=0x%08x\r\n", st);
+        QcomAudLogFlush();
+        IoDeleteDevice(devObj);
+        return st;
+    }
+
+    g_ChargeSymLinked = TRUE;
+    devObj->Flags |= DO_BUFFERED_IO;
+    devObj->Flags &= ~DO_DEVICE_INITIALIZING;
+    InterlockedExchangePointer((PVOID volatile *)&g_ChargeHw, Hw);
+    InterlockedExchangePointer((PVOID volatile *)&g_ChargeDevObj, devObj);
+    QcomAudLogFmt("[CHARGE-CTRL] \\\\.\\SocratesCharge ready (SDDL SY/BA=GA BU=GR)\r\n");
+    QcomAudLogFlush();
+    return STATUS_SUCCESS;
+}
+
+VOID QcomAudChargeCleanupDevice(VOID) {
+    PDEVICE_OBJECT devObj = (PDEVICE_OBJECT)InterlockedExchangePointer((PVOID volatile *)&g_ChargeDevObj, NULL);
+    InterlockedExchangePointer((PVOID volatile *)&g_ChargeHw, NULL);
+    if (g_ChargeSymLinked) {
+        (void)IoDeleteSymbolicLink(&g_ChargeSymLink);
+        g_ChargeSymLinked = FALSE;
+    }
+    if (devObj) {
+        IoDeleteDevice(devObj);
+    }
+}
+
+static VOID QcomAudFillChargeTelemetry(QCOM_AUD_HW *Hw, SOCRATES_CHARGE_TELEMETRY_EX *Out) {
+    WINSHENG_BATTMGR_SNAPSHOT snap;
+    BOOLEAN hasSnap = FALSE;
+    ULONG actLim = 0U, actPps = 0U, actUnlocked = 0U, actBypass = 0U, actFault = 0U, appSeq = 0U;
+    KIRQL irql;
+    LARGE_INTEGER sysTime;
+    KeQuerySystemTimePrecise(&sysTime);
+
+    KeAcquireSpinLock(&Hw->BattSnapLock, &irql);
+    hasSnap = Hw->HasBattSnap;
+    if (hasSnap) snap = Hw->LastBattSnap;
+    actLim      = Hw->ActiveChargeLimitPct;
+    actPps      = Hw->ActiveFreePpsEnable;
+    actUnlocked = Hw->ActiveFreePpsUnlocked;
+    actBypass   = Hw->ActiveForceBypass;
+    actFault    = Hw->ActiveChargeFault;
+    appSeq      = Hw->ChargeAppliedSeq;
+    KeReleaseSpinLock(&Hw->BattSnapLock, irql);
+
+    int pending = (InterlockedCompareExchange(&Hw->ChargePolicyPending, 0, 0) != 0) ? 1 : 0;
+    socrates_charge_build_telemetry_ex(
+        hasSnap ? &snap : NULL,
+        hasSnap ? 1 : 0,
+        sysTime.QuadPart,
+        actLim,
+        actPps,
+        actUnlocked,
+        pending,
+        actFault ? 1 : 0,
+        actBypass ? 1 : 0,
+        appSeq,
+        Out);
+}
+
+NTSTATUS QcomAudChargeDispatch(PDEVICE_OBJECT DeviceObject, PIRP Irp) {
+    UNREFERENCED_PARAMETER(DeviceObject);
+    PIO_STACK_LOCATION isl = IoGetCurrentIrpStackLocation(Irp);
+    NTSTATUS st = STATUS_SUCCESS;
+    ULONG_PTR info = 0U;
+
+    if (isl->MajorFunction == IRP_MJ_CREATE ||
+        isl->MajorFunction == IRP_MJ_CLOSE ||
+        isl->MajorFunction == IRP_MJ_CLEANUP) {
+        Irp->IoStatus.Status = STATUS_SUCCESS;
+        Irp->IoStatus.Information = 0U;
+        IoCompleteRequest(Irp, IO_NO_INCREMENT);
+        return STATUS_SUCCESS;
+    }
+
+    QCOM_AUD_HW *hw = (QCOM_AUD_HW *)InterlockedCompareExchangePointer((PVOID volatile *)&g_ChargeHw, NULL, NULL);
+    if (!hw) {
+        st = STATUS_DEVICE_NOT_READY;
+        Irp->IoStatus.Status = st;
+        Irp->IoStatus.Information = 0U;
+        IoCompleteRequest(Irp, IO_NO_INCREMENT);
+        return st;
+    }
+
+    if (isl->MajorFunction == IRP_MJ_DEVICE_CONTROL) {
+        ULONG code    = isl->Parameters.DeviceIoControl.IoControlCode;
+        ULONG inLen   = isl->Parameters.DeviceIoControl.InputBufferLength;
+        ULONG outLen  = isl->Parameters.DeviceIoControl.OutputBufferLength;
+        PVOID sysBuf  = Irp->AssociatedIrp.SystemBuffer;
+
+        if (code == IOCTL_SOCRATES_CHARGE_GET_TELEMETRY) {
+            if (outLen < sizeof(SOCRATES_CHARGE_TELEMETRY) || !sysBuf) {
+                st = STATUS_BUFFER_TOO_SMALL;
+            } else {
+                SOCRATES_CHARGE_TELEMETRY_EX ex;
+                QcomAudFillChargeTelemetry(hw, &ex);
+                RtlCopyMemory(sysBuf, &ex.Base, sizeof(SOCRATES_CHARGE_TELEMETRY));
+                info = sizeof(SOCRATES_CHARGE_TELEMETRY);
+            }
+        } else if (code == IOCTL_SOCRATES_CHARGE_GET_TELEMETRY_EX) {
+            if (outLen < sizeof(SOCRATES_CHARGE_TELEMETRY_EX) || !sysBuf) {
+                st = STATUS_BUFFER_TOO_SMALL;
+            } else {
+                SOCRATES_CHARGE_TELEMETRY_EX ex;
+                QcomAudFillChargeTelemetry(hw, &ex);
+                RtlCopyMemory(sysBuf, &ex, sizeof(SOCRATES_CHARGE_TELEMETRY_EX));
+                info = sizeof(SOCRATES_CHARGE_TELEMETRY_EX);
+            }
+        } else if (code == IOCTL_SOCRATES_CHARGE_GET_POLICY) {
+            if (outLen < sizeof(SOCRATES_CHARGE_POLICY) || !sysBuf) {
+                st = STATUS_BUFFER_TOO_SMALL;
+            } else {
+                SOCRATES_CHARGE_POLICY pol;
+                RtlZeroMemory(&pol, sizeof(pol));
+                pol.Version = SOCRATES_CHARGE_VERSION;
+                pol.Size = (uint32_t)sizeof(SOCRATES_CHARGE_POLICY);
+                KIRQL irql;
+                KeAcquireSpinLock(&hw->BattSnapLock, &irql);
+                pol.FreePpsEnable  = hw->ActiveFreePpsEnable;
+                pol.ChargeLimitPct = hw->ActiveChargeLimitPct;
+                if (hw->ActiveForceBypass != 0U) {
+                    pol.Flags |= SOCRATES_CHG_POL_FORCE_BYPASS;
+                }
+                KeReleaseSpinLock(&hw->BattSnapLock, irql);
+                RtlCopyMemory(sysBuf, &pol, sizeof(pol));
+                info = sizeof(pol);
+            }
+        } else if (code == IOCTL_SOCRATES_CHARGE_SET_POLICY) {
+            if (!QcomAudCallerIsAdminOrSystem(Irp)) {
+                st = STATUS_ACCESS_DENIED;
+            } else if (inLen < sizeof(SOCRATES_CHARGE_POLICY) || !sysBuf) {
+                st = STATUS_BUFFER_TOO_SMALL;
+            } else {
+                SOCRATES_CHARGE_POLICY pol;
+                RtlCopyMemory(&pol, sysBuf, sizeof(pol));
+                if (socrates_charge_policy_validate(&pol) != 0) {
+                    st = STATUS_INVALID_PARAMETER;
+                } else {
+                    /* ForceBypass is NEVER persisted to registry (safety: never boot stuck not charging) */
+                    if ((pol.Flags & SOCRATES_CHG_POL_PERSIST_REGISTRY) != 0U) {
+                        NTSTATUS rs1 = QcomAudWriteRegDword(L"FreePpsEnable", pol.FreePpsEnable);
+                        NTSTATUS rs2 = QcomAudWriteRegDword(L"ChargeLimitPct", pol.ChargeLimitPct);
+                        if (!NT_SUCCESS(rs1) || !NT_SUCCESS(rs2)) {
+                            QcomAudLogFmt("[CHARGE-CTRL] WARN: persist reg failed rs1=0x%08x rs2=0x%08x\r\n", rs1, rs2);
+                            QcomAudLogFlush();
+                            st = !NT_SUCCESS(rs1) ? rs1 : rs2;
+                        }
+                    }
+                    if (NT_SUCCESS(st)) {
+                        LONG wantBypass = ((pol.Flags & SOCRATES_CHG_POL_FORCE_BYPASS) != 0U) ? 1L : 0L;
+                        InterlockedExchange(&hw->TargetChargeLimitPct, (LONG)pol.ChargeLimitPct);
+                        InterlockedExchange(&hw->TargetFreePpsEnable, (LONG)pol.FreePpsEnable);
+                        InterlockedExchange(&hw->TargetForceBypass, wantBypass);
+                        InterlockedExchange(&hw->ChargePolicyPending, 1L);
+                        KeSetEvent(&hw->BattmgrWakeEvent, IO_NO_INCREMENT, FALSE);
+                        if (outLen >= sizeof(SOCRATES_CHARGE_POLICY)) {
+                            RtlCopyMemory(sysBuf, &pol, sizeof(pol));
+                            info = sizeof(pol);
+                        }
+                    }
+                }
+            }
+        } else if (code == IOCTL_SOCRATES_CHARGE_RELOAD_CONFIG) {
+            if (!QcomAudCallerIsAdminOrSystem(Irp)) {
+                st = STATUS_ACCESS_DENIED;
+            } else {
+                ULONG rawLim = QcomAudReadRegDword(L"ChargeLimitPct", 0U);
+                ULONG rawPps = QcomAudReadRegDword(L"FreePpsEnable", 1U);
+                if (!socrates_charge_limit_valid(rawLim)) {
+                    KIRQL irql;
+                    KeAcquireSpinLock(&hw->BattSnapLock, &irql);
+                    hw->ActiveChargeFault = 1U;
+                    KeReleaseSpinLock(&hw->BattSnapLock, irql);
+                    st = STATUS_INVALID_PARAMETER;
+                } else {
+                    ULONG ppsNorm = (rawPps != 0U) ? 1U : 0U;
+                    InterlockedExchange(&hw->TargetChargeLimitPct, (LONG)rawLim);
+                    InterlockedExchange(&hw->TargetFreePpsEnable, (LONG)ppsNorm);
+                    InterlockedExchange(&hw->TargetForceBypass, 0L);
+                    InterlockedExchange(&hw->ChargePolicyPending, 1L);
+                    KeSetEvent(&hw->BattmgrWakeEvent, IO_NO_INCREMENT, FALSE);
+                    if (outLen >= sizeof(SOCRATES_CHARGE_POLICY) && sysBuf) {
+                        SOCRATES_CHARGE_POLICY pol;
+                        RtlZeroMemory(&pol, sizeof(pol));
+                        pol.Version = SOCRATES_CHARGE_VERSION;
+                        pol.Size = (uint32_t)sizeof(SOCRATES_CHARGE_POLICY);
+                        pol.FreePpsEnable = ppsNorm;
+                        pol.ChargeLimitPct = rawLim;
+                        RtlCopyMemory(sysBuf, &pol, sizeof(pol));
+                        info = sizeof(pol);
+                    }
+                }
+            }
+        } else {
+            st = STATUS_INVALID_DEVICE_REQUEST;
+        }
+    } else {
+        st = STATUS_INVALID_DEVICE_REQUEST;
+    }
+
+    Irp->IoStatus.Status = st;
+    Irp->IoStatus.Information = info;
+    IoCompleteRequest(Irp, IO_NO_INCREMENT);
+    return st;
 }

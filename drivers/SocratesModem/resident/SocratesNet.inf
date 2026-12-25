@@ -7,7 +7,7 @@ Signature   = "$Windows NT$"
 Class       = Net
 ClassGUID   = {4d36e972-e325-11ce-bfc1-08002be10318}
 Provider    = %ManufacturerName%
-DriverVer   = 12/16/2026,3.0.0.0
+DriverVer   = 12/24/2026,3.0.2.0
 CatalogFile = SocratesNet.cat
 PnpLockdown = 1
 
