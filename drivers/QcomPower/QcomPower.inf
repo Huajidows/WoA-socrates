@@ -1,0 +1,52 @@
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = Battery
+ClassGuid   = {72631e54-78a4-11d0-bcf7-00aa00b7b32a}
+Provider    = %ProviderName%
+DriverVer   = 12/24/2026,2.1.8.0
+CatalogFile = QcomPower.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%
+
+[SourceDisksFiles]
+QcomPower.sys = 1
+
+[Manufacturer]
+%ManufacturerName% = Models,NTARM64
+
+[Models.NTARM64]
+%DeviceName% = QcomPower_Inst, ACPI\SHNG0003
+
+[QcomPower_Inst.NT]
+Include   = battery.inf
+Needs     = Battery_Inst
+CopyFiles = QcomPower_Copy
+AddReg    = QcomPower_AddReg
+
+[QcomPower_Copy]
+QcomPower.sys
+
+[QcomPower_AddReg]
+HKR,,PowerSourceType,0x00000001,00,00,00,00
+
+[QcomPower_Inst.NT.Services]
+AddService = QcomPower, 0x00000002, QcomPower_Service
+
+[QcomPower_Service]
+DisplayName    = %ServiceDesc%
+ServiceType    = 1
+StartType      = 3
+ErrorControl   = 1
+ServiceBinary  = %13%\QcomPower.sys
+
+[Strings]
+ProviderName     = "Socrates"
+ManufacturerName = "Qualcomm / Redmi K60 Pro"
+DiskName         = "Socrates PMIC GLINK Battery Driver Disk"
+DeviceName       = "Redmi K60 Pro BM5K Battery (ADSP PMIC GLINK)"
+ServiceDesc      = "Socrates Mainline ADSP PMIC GLINK Battery Miniclass Driver"

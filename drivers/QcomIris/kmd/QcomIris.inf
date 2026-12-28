@@ -1,0 +1,55 @@
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = MEDIA
+ClassGuid   = {4d36e96c-e325-11ce-bfc1-08002be10318}
+Provider    = %Mfg%
+CatalogFile = QcomIris.cat
+DriverVer   = 12/28/2026,2.7.0.0
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir     = 13
+QcomIris_Mft64     = 11
+QcomIris_Mft32     = 16425
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+QcomIris.sys           = 1
+WinQcomIrisMft.dll     = 1
+WinQcomIrisMft_x86.dll = 1
+
+[Manufacturer]
+%Mfg% = Standard,NTARM64
+
+[Standard.NTARM64]
+%DevDesc% = QcomIris_Inst, ACPI\SHNG0008
+
+[QcomIris_Inst.NTARM64]
+CopyFiles = QcomIris_Copy, QcomIris_Mft64, QcomIris_Mft32
+
+[QcomIris_Copy]
+QcomIris.sys
+
+[QcomIris_Mft64]
+WinQcomIrisMft.dll
+
+[QcomIris_Mft32]
+WinQcomIrisMft_x86.dll
+
+[QcomIris_Inst.NTARM64.Services]
+AddService = QcomIris, 0x00000002, QcomIris_Svc
+
+[QcomIris_Svc]
+DisplayName   = %SvcDesc%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %13%\QcomIris.sys
+
+[Strings]
+Mfg      = "Xiaomi / Qualcomm"
+DiskName = "QcomIris Installation Disk"
+DevDesc  = "Qualcomm SM8550 Iris v3 Hardware Video Decoder & Encoder"
+SvcDesc  = "Qualcomm SM8550 Iris v3 Video Codec Service"

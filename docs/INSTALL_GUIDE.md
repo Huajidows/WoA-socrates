@@ -1,6 +1,9 @@
 # Redmi K60 Pro (`socrates`) Windows 11 ARM64 完整安装教程
 
-> 本文档面向 **Redmi K60 Pro（代号 `socrates`，Snapdragon 8 Gen 2 / SM8550）**，涵盖从微软官方服务器拉取 Windows 11 ARM64 镜像、备份关键分区、提取高通专有固件、分区部署系统、一键安装驱动到 5G 双卡验证的完整流程。
+> 本文档面向 **Redmi K60 Pro（代号 `socrates`，Snapdragon 8 Gen 2 / SM8550）**，涵盖从微软官方服务器拉取 Windows 11 ARM64 镜像、字节安全备份关键分区、全量提取高通专有固件、分区（含清空/免格式化指引）、4Kn VHDX 离线预装与 BCD 修补、一键安装驱动到全硬件与 5G 双卡验收的完整流程。
+>
+> - ⚠️ **三大常见踩坑排错（ESP 簇数 / BCD `0xc000000e` / `extend filesystem`）**：[`ESP-BCD-DISKPART-FIXES.md`](ESP-BCD-DISKPART-FIXES.md)
+> - 💾 **已有 Android 数据不想清空 `userdata`（进阶免格式化缩容）**：[`NO-FORMAT-SHRINK.md`](NO-FORMAT-SHRINK.md)
 
 ---
 
@@ -9,12 +12,20 @@
 1. **设备要求**
    - Redmi K60 Pro (`socrates`)，已解锁 Bootloader（BL 锁）；
    - 安卓系统已获取 Root（KernelSU / Magisk，用于备份分区与提取本机高通固件）；
+   - **底包说明**：官方系统已停更，建议更新至**官方最新停更底包**（尤其若计划试用实验性 12G UEFI 镜像，必须处于最新官方底包）；
    - 预留至少 **64 GB** 可用 UFS 存储空间（建议 100–150 GB，用于 Windows 系统盘）。
-2. **电脑端工具**
-   - Windows 10/11 电脑（管理员 PowerShell）；
+2. **电脑端工具与驱动准备**
+   - Windows 10/11 电脑（管理员 PowerShell + 普通/管理员 `cmd`）；
    - `adb` 与 `fastboot`（Android Platform-Tools，已加入 PATH）；
    - Python 3.10+；
-   - 下载本仓库最新 **`v1.1.0`** 完整整合包 `WoA-socrates-v1.1.0-arm64.zip` 并解压至工作目录（下文记为 `D:\WoA-socrates\`；已一站式内置全套最新驱动、四摄原生相机以及修复 8G/12G 静态兜底越界的 `uefi\UEFI-socrates-v0.7-safe8g-windows.img` / `SILICIUM_UEFI_socrates_v07_safe8g_dualboot.fd` / `BootShim.Dualboot.bin`）。
+   - 下载本仓库最新 **`v1.2.0`** 完整整合包 `WoA-socrates-v1.2.0-arm64.zip` 并解压至工作目录（下文记为 `D:\WoA-socrates\`）；
+   - **【建议前置准备】Wi-Fi 7 驱动（FastConnect 7800 / `WCN7850`，本仓库不内置闭源驱动）**：
+     为避免首次进 Windows 桌面时没有 Wi-Fi 无法联网或远程接管，**强烈建议现在就拉取并提前放入 `D:\WoA-socrates\drivers\QcomWcn7850Wifi\`**，后续离线 `dism` 注入时即可一次性打进系统，开机即有 Wi-Fi：
+     - **方案 A（推荐，WHQL 签名免测试签名即开即用）**：Qualcomm `qcwlanhmt8380` `1.0.4458.2600`（微软 WHQL 签名闭源驱动）
+       - 来源 1：[SharkyWoA/SharkyWoA-sheng Releases](https://github.com/SharkyWoA/SharkyWoA-sheng/releases)（下载最新 `SharkyWoA-sheng-installer-*.zip`，取出其中 `dist/drivers/QcomWcn7850Wifi/` 放至 `D:\WoA-socrates\drivers\QcomWcn7850Wifi\`）；
+       - 来源 2：[Microsoft Update Catalog](https://www.catalog.update.microsoft.com/Search.aspx?q=Qualcomm+FastConnect+7800)（搜索 ARM64 `hmt8380` `1.0.4458.2600` 或更新版本）。
+     - **方案 B（开源备选）**：[UniXNU/Ath12kWifi](https://github.com/UniXNU/Ath12kWifi)。
+     - **方案 C**：暂不预装（首次进系统改用 USB-C 有线网卡，或直接在手机触屏本地运行安装脚本）。
 
 ---
 
@@ -23,65 +34,64 @@
 微软已正式面向公众提供 **Windows 11 ARM64 官方 ISO**（直连微软官方 CDN `software.download.prss.microsoft.com`）。推荐使用以下任意一种方式获取：
 
 ### 方式 A：微软官网直接下载（最简单，推荐）
-1. 访问微软官方下载页：
-   - https://www.microsoft.com/software-download/windows11arm64
-2. 在 **「下载 Windows 11 磁盘映像 (ISO)（适用于基于 Arm64 的设备）」** 中选择 `Windows 11 (multi-edition ISO for Arm64 devices)` → 选择语言（如 `Chinese (Simplified)` 或 `English`）→ 点击 **「64-bit Download」** 获取微软直链并下载。
+1. 访问微软官方下载页：https://www.microsoft.com/software-download/windows11arm64
+2. 选择 `Windows 11 (multi-edition ISO for Arm64 devices)` → 选择语言 → 下载 ARM64 ISO。
 
 ### 方式 B：命令行自动获取微软官方直链（`Fido.ps1`，适合自动化/脚本）
-在电脑端管理员 PowerShell 中运行开源脚本 [Fido](https://github.com/pbatard/Fido) 直接向微软官方 API 请求 ARM64 ISO 下载链接：
+在电脑端管理员 PowerShell 中运行开源脚本 [Fido](https://github.com/pbatard/Fido)：
 ```powershell
-# 下载 Fido 官方脚本（仅调用微软官方下载接口，不经过第三方镜像源）
 Invoke-WebRequest -Uri "https://raw.githubusercontent.com/pbatard/Fido/master/Fido.ps1" -OutFile ".\Fido.ps1"
-
-# 获取 Windows 11 ARM64 中文简体最新正式版直链并下载
 $url = powershell -ExecutionPolicy Bypass -File .\Fido.ps1 -Win 11 -Rel Latest -Ed Pro -Lang "Chinese (Simplified)" -Arch Arm64 -GetUrl
 Write-Host "Microsoft Official ARM64 ISO URL: $url"
 curl.exe -L -C - -o .\Win11_ARM64_zh-CN.iso $url
 ```
-> 提示：若需特定版本（如 24H2 / 25H2 预览版），也可使用 [UUP dump](https://uupdump.net/) 选择 `arm64` 构建官方原版 ISO（同样从微软官方 Windows Update 服务器拉取 ESD 组装）。
 
 ### 验证并挂载 ISO
 ```powershell
-# 核对文件哈希（可与微软下载页给出的 SHA-256 比对）
 Get-FileHash .\Win11_ARM64_zh-CN.iso -Algorithm SHA256
-
-# 挂载 ISO，记下盘符（例如 X:）
 $mnt = Mount-DiskImage -ImagePath (Resolve-Path .\Win11_ARM64_zh-CN.iso) -PassThru
 $isoDrive = ($mnt | Get-Volume).DriveLetter + ":"
-Write-Host "Mounted at $isoDrive"
-
-# 查看镜像内的版本索引（通常 Pro 专业版为 Index 6 或通过 Name 确认）
 dism /Get-WimInfo /WimFile:"$isoDrive\sources\install.wim"
 ```
 
 ---
 
-## 三、关键分区安全备份（必做！不可跳过）
+## 三、关键分区字节安全备份（必做！不可跳过）
 
-在修改任何分区之前，**务必先在 Android 下通过 ADB 备份分区表、启动镜像与基带校准分区**：
-```bash
-mkdir -p backup_socrates
-adb shell "su -c 'dd if=/dev/block/sda bs=4096 count=1024'" > backup_socrates/sda_gpt_backup.bin
-adb shell "su -c 'cat /dev/block/by-name/boot_a'" > backup_socrates/boot_a_orig.img
-adb shell "su -c 'cat /dev/block/by-name/modemst1'" > backup_socrates/modemst1.bin
-adb shell "su -c 'cat /dev/block/by-name/modemst2'" > backup_socrates/modemst2.bin
-adb shell "su -c 'cat /dev/block/by-name/fsg'" > backup_socrates/fsg.bin
-adb shell "su -c 'cat /dev/block/by-name/fsc'" > backup_socrates/fsc.bin
-adb shell "su -c 'cat /dev/block/by-name/persist'" > backup_socrates/persist.img
+> ⚠️ **严禁使用 `adb shell ... > file` 或在 PowerShell 中用 `>` 重定向二进制数据！**
+> `adb shell` 经过 PTY 会将 `\n` 改写为 `\r\n`，PowerShell 的 `>` 更会对二进制流做文本编码转换，静默写坏 `boot_a`、GPT 或 `nv_ro`（会直接导致无法开机或 5G `CRITICAL_DATA_CHECK_FAILED`）。**请务必在 Windows `cmd.exe` 中使用 `adb exec-out`！**
+
+在 **Windows `cmd.exe`** 中执行：
+```cmd
+mkdir backup_socrates
+adb exec-out "su -c 'dd if=/dev/block/sda bs=4096 count=1024 2>/dev/null'" > backup_socrates\sda_gpt_backup.bin
+adb exec-out "su -c 'cat /dev/block/by-name/boot_a'" > backup_socrates\boot_a_orig.img
+adb exec-out "su -c 'cat /dev/block/by-name/modemst1'" > backup_socrates\modemst1.bin
+adb exec-out "su -c 'cat /dev/block/by-name/modemst2'" > backup_socrates\modemst2.bin
+adb exec-out "su -c 'cat /dev/block/by-name/fsg'" > backup_socrates\fsg.bin
+adb exec-out "su -c 'cat /dev/block/by-name/fsc'" > backup_socrates\fsc.bin
+adb exec-out "su -c 'cat /dev/block/by-name/persist'" > backup_socrates\persist.img
+dir backup_socrates
 ```
-> ⚠️ **请妥善离线保存 `backup_socrates/`**，切勿上传到任何公开网络（其中包含本机校准与隐私信息）。
+*(校验参考：`modemst1` / `modemst2` / `fsg` 均为 `8,388,608` 字节，`fsc` 为 `1,048,576` 字节。请妥善离线保存，切勿上传至公开网络。)*
 
 ---
 
-## 四、从本机安卓提取高通专有固件
+## 四、从本机安卓提取全部高通专有固件
 
-本仓库不分发高通闭源固件，请连接手机（Android + USB 调试 + Root）运行提取脚本：
+本仓库不分发任何高通闭源固件。连接手机（Android + USB 调试 + Root），在电脑运行：
 ```bash
 python tools/Extract-SocratesFirmware.py --out ./socrates_fw_extracted
 ```
-脚本会先校验机型为 `socrates`，随后自动提取：
-- `socrates_fw_extracted/socrates_modem/`（`modem.*`, `ipa_fws.*`, `mba.*`, `qdsp6m.*` 等）
-- `socrates_fw_extracted/socrates_adsp/`（`adsp.*`, `battmgr.*`, `a740_zap.*` 等）
+脚本会自动校验机型为 `socrates`，使用字节安全的 `adb exec-out` 提取全部 6 类固件/数据：
+1. `socrates_modem/`：`modem.*`、**`modem_dtb.*`**、`mba.*`、`qdsp6m.*`、`ipa_fws.*`
+2. `socrates_modem/readonly/firmware/image/modem_pr/`：完整的 `modem_pr` 运营商配置树（供 TFTP 只读挂载）
+3. `socrates_modem/nv_ro/`：`{modemst1,modemst2,fsg,fsc}.img`（只读 RAM 快照并校验大小与 SHA-256，绝不写回 UFS）
+4. `socrates_adsp/`：`adsp.*`、**`adsp_dtb.*`**、`adspr.*`、`adsps.*`、`adspua.*`、`battmgr.*`
+5. `socrates_persist/sensors/`：`/mnt/vendor/persist/sensors` 与 `/vendor/etc/sensors`（FastRPC `sensorspd` / ALS / 加速度计必需）
+6. `adreno740/`（`gmu_gen70200.bin`、`a740_sqe.fw`、`a740_zap.mbn`）、`qca/`（`hmtbtfw20.tlv`、`hmtnv20.bin`）、`WinShengFw/fw_video/vpu30_4v.mbn`（GPU / 蓝牙 / Iris 视频编解码必需；若本机个别路径有差异，脚本会明确打印缺失项与来源提示）
+
+> ⚠️ **严禁外传与公开分享提醒**：提取生成的 `socrates_fw_extracted/` 目录同时包含高通专有闭源固件以及带有**本机 IMEI、射频校准、传感器标定等个人设备隐私信息**的 `nv_ro/` 与 `socrates_persist/`。**请勿将其发送给他人，切勿打包上传至公开网盘、群文件或开源仓库**，仅限本机离线妥善留存使用！
 
 ---
 
@@ -89,41 +99,31 @@ python tools/Extract-SocratesFirmware.py --out ./socrates_fw_extracted
 
 ### 1. 重分区全步骤（4Kn UFS `sda` 扩展 128 项 GPT + 缩容 `userdata`）
 
-> ⚠️ **高危操作提示**：Redmi K60 Pro 的 UFS 4.0（`sda`）逻辑/物理扇区均为 **4096 字节（4Kn）**，原厂 GPT 仅声明 `num_parts = 32`（第 32 项即为 `userdata`）。重分区前请务必确认已完成第三节的完整备份（尤其是 `sda` 头部/尾部原始 GPT 与 `boot_a`、`modemst1/2`、`fsg`、`fsc`、`persist`）并备份好手机里的个人数据（缩容 `userdata` 后需要格式化 `userdata`）。
+> ⚠️ **数据保留分流与严正风险警告**：
+> - 如果 `userdata` 内有 Android 个人数据且希望尝试保留，请**不要**执行下方 `parted rm 32` + `mkfs.f2fs`，先阅读进阶参考 [`NO-FORMAT-SHRINK.md`](NO-FORMAT-SHRINK.md)（在 TWRP 中先在线缩 F2FS → 离线校验 → 再写 GPT）。
+> - **【重要边界】免格式化缩容方案属于实验性高危操作，绝不保证 100% 可靠！“保留 `userdata`”绝不代表不需要备份重要数据**——缩容或写 GPT 期间一旦发生掉电、内核异常或 LBA 计算失误，仍可能导致整个 `/data` 不可挂载或数据丢失。**无论走哪条路线、尤其是手动操作时，请务必先把所有个人重要数据完整拷贝出手机并做好 GPT/关键分区备份！**
+> - 如果机器可清空或已完成个人数据备份，按下方标准步骤执行即可。
 
 #### 1.1 备份原厂完整 GPT 头尾（生成可无损还原的 `gpt_both0_stock.bin`）
-在 Android（Root）或 Recovery 下读取 `sda` 开头 6 个 4K 扇区（MBR + 主 GPT 头 + 4 扇区条目区）与末尾 5 个 4K 扇区（备份条目区 + 备份 GPT 头）：
+在 **Windows `cmd.exe`**（或 Linux/macOS 终端，均使用字节安全 `adb exec-out`）中备份头 6 扇区与尾 5 扇区（11 × 4096 = `45,056` 字节）：
 ```bash
-mkdir -p backup_socrates
-# 读取 sda 总扇区数（512GB 机型通常为 124331008 个 4K 扇区）
-TOTAL_4K=$(adb shell "su -c 'blockdev --getsize64 /dev/block/sda'" | tr -d '\r')
-LAST_5=$((TOTAL_4K / 4096 - 5))
-
-adb shell "su -c 'dd if=/dev/block/sda bs=4096 count=6'" > backup_socrates/sda_gpt_head.bin
-adb shell "su -c 'dd if=/dev/block/sda bs=4096 skip=$LAST_5 count=5'" > backup_socrates/sda_gpt_tail.bin
-
-# 拼接成 11 扇区（45056 字节）原厂 gpt_both0_stock.bin，可用于 Fastboot 一键还原原厂分区表
-cat backup_socrates/sda_gpt_head.bin backup_socrates/sda_gpt_tail.bin > backup_socrates/gpt_both0_stock.bin
+# 查看 sda 总字节数并计算末尾 5 个 4K 扇区起始偏移 LAST_5 = total_bytes / 4096 - 5
+adb shell "su -c 'blockdev --getsize64 /dev/block/sda'"
+# 假设 512GB 机型总扇区数为 124331008，则 LAST_5 = 124331003：
+adb exec-out "su -c 'dd if=/dev/block/sda bs=4096 count=6 2>/dev/null'" > backup_socrates/sda_gpt_head.bin
+adb exec-out "su -c 'dd if=/dev/block/sda bs=4096 skip=124331003 count=5 2>/dev/null'" > backup_socrates/sda_gpt_tail.bin
+# Windows cmd 合并: copy /b backup_socrates\sda_gpt_head.bin + backup_socrates\sda_gpt_tail.bin backup_socrates\gpt_both0_stock.bin
+# Linux/macOS 合并: cat backup_socrates/sda_gpt_head.bin backup_socrates/sda_gpt_tail.bin > backup_socrates/gpt_both0_stock.bin
 ```
 
 #### 1.2 划分 Windows 分区（推荐 1 MiB = 256 × 4K 扇区对齐）
-推荐在 Recovery（TWRP / OrangeFox）中使用 `sgdisk` / `parted`，或离线生成双系统 `gpt_both0_socrates.bin` 后通过 Fastboot 写入：
-- **方式 A（Fastboot 刷写离线生成的精确 GPT，推荐，不破坏 1..31 原厂分区）**：
-  - 保留 1..31 号分区字节级不变，将 GPT 条目数从 `32` 扩展至 `128`（利用原厂已预留的 4 扇区条目空间 `LBA 2..5`），缩容第 32 号 `userdata`（例如从末尾留出 `150 GiB`），依次追加：
-    - `sda33` (`winesp`)：`512 MiB`，Type GUID `C12A7328-F81F-11D2-BA4B-00A0C93EC93B`（EFI System Partition）
-    - `sda34` (`winstage`)：`10 GiB`，Type GUID `EBD0A0A2-B9E5-4433-87C0-68B6B72699C7`（可选暂存/WinPE 分区）
-    - `sda35` (`win11`)：剩余约 `139.5 GiB`，Type GUID `EBD0A0A2-B9E5-4433-87C0-68B6B72699C7`（Windows 11 系统盘）
-  - 刷入新 GPT 并重启到 Recovery/Android 生效：
-    ```bash
-    fastboot flash partition:0 gpt_both0_socrates_150g.bin
-    fastboot reboot recovery   # 或 fastboot reboot
-    ```
-- **方式 B（在 Recovery 中直接用 `parted` 手动分区）**：
+- **方式 A（Fastboot 刷写离线生成的精确 GPT，不破坏 1..31 原厂分区）**：将原厂 32 项 GPT 扩展至 128 项，缩容 `userdata` (32)，追加 `winesp` (512 MiB, EFI System Partition)、可选 `winstage` 与 `win11` (100 GiB+)，随后 `fastboot flash partition:0 <new_gpt.bin>` 并 `fastboot reboot recovery`。
+- **方式 B（Recovery `parted` 手动分区，会清空 `userdata`）**：
   ```bash
   adb shell
   parted /dev/block/sda
   (parted) unit s
-  (parted) print                      # 记下 userdata(32) 的起始扇区 Start 与结束扇区 End
+  (parted) print                      # 记下 userdata(32) 的 Start 与 End
   (parted) rm 32                      # 删除原 userdata（数据会清空！）
   (parted) mkpart userdata <Start> <NewEnd>
   (parted) mkpart winesp fat32 <EspStart> <EspEnd>      # 512 MiB，1 MiB (256s) 对齐
@@ -132,99 +132,128 @@ cat backup_socrates/sda_gpt_head.bin backup_socrates/sda_gpt_tail.bin > backup_s
   (parted) quit
   ```
 
-#### 1.3 格式化新分区（务必 4Kn 对齐！）
-在 Recovery（或 Android Root）中执行格式化，确保分区表重读且文件系统块大小与 4Kn UFS 匹配：
+#### 1.3 格式化新分区（务必 4Kn + `-s 1` 对齐！）
 ```bash
-# 1. 格式化缩容后的 userdata（使安卓重新识别新容量；如在 Recovery 也可直接点「格式化 Data」）
+# 1. 格式化缩容后的 userdata（若走无损缩容请跳过此行！）
 mkfs.f2fs -f -O extra_attr,inode_checksum,sb_checksum,compression /dev/block/by-name/userdata
-# 或在 Fastboot 下执行：fastboot format:f2fs userdata
 
-# 2. 格式化 winesp 为 4Kn FAT32（-S 4096 扇区大小）
-mkfs.vfat -F 32 -S 4096 -n WINESP /dev/block/by-name/winesp
+# 2. 格式化 winesp 为 4Kn FAT32 —— 必须显式加 -s 1（1 扇区/簇）！
+#    TWRP 旧版 mkfs.vfat 不加 -s 1 会默认 8 扇区/簇（约 16376 簇 < 65525 下限），导致 UEFI 报 No Operating System Found！
+mkfs.fat -F 32 -S 4096 -s 1 -n WINESP /dev/block/by-name/winesp
 
-# 3. 格式化 win11 为 4Kn NTFS（若使用下方「方式一 ADB 流式直写 4Kn VHDX」，此步可省略，流式写入会直接覆盖 NTFS 头）
+# 强制校验 BPB：第 13 字节（SecPerClus）必须输出 1！
+od -An -tu1 -j 13 -N 1 /dev/block/by-name/winesp
+
+# 3. 格式化 win11 为 4Kn NTFS（若使用下方方式一流式直写可省略）
 mkfs.ntfs -f -s 4096 -L WIN11 /dev/block/by-name/win11
 
-# 4. 校验三个分区块设备均已识别
+# 4. 校验节点
 ls -l /dev/block/by-name/userdata /dev/block/by-name/winesp /dev/block/by-name/win11
 ```
 
 ---
 
-### 方式一（推荐快速安装）：电脑端 4Kn VHDX 离线预装驱动 + 安卓/Recovery 内 ADB 流式直写
+### 方式一（推荐快速安装）：电脑端 4Kn VHDX 离线预装驱动 + BCD 修补 + ADB 流式直写
 
-> **核心优势**：无需折腾手机端 USB 大容量存储（MSC）模式，直接在 **Android（Root）或 Recovery** 下经 USB ADB 完成系统释放与离线驱动注入；电脑端采用 `gzip -1` 实时压缩流式直写，22 GiB 4Kn NTFS 分区实际仅传输约 6–7 GiB，且**首次开机即自带全套驱动与固件**。
-
-#### 步骤 1：在电脑端创建原生 4Kn VHDX 并释放镜像 + 离线注入驱动
-1. 使用 `virtdisk.dll`（`SectorSizeInBytes = 4096`, `PhysicalSectorSizeInBytes = 4096`）创建原生 4Kn 虚拟盘（如 `24 GiB` 动态 VHDX，确保与手机 UFS 的 4Kn 扇区完全一致），初始化 GPT 并格式化为 4Kn NTFS，挂载为 `W:`；同时创建一个临时 FAT32 VHD 挂载为 `Y:` 用于生成 EFI 引导文件。
-2. 释放 Windows 11 ARM64 镜像并**离线预注入驱动、固件与启动项**：
+#### 步骤 1：电脑端创建原生 4Kn VHDX、释放镜像、离线注入驱动并修补 BCD
+1. 使用 `virtdisk.dll`（`SectorSizeInBytes = 4096`, `PhysicalSectorSizeInBytes = 4096`）创建原生 4Kn 约 `24 GiB` VHDX，格式化为 4Kn NTFS 挂载为 `W:`；另建临时 FAT32 VHD 挂载为 `Y:`。
+2. 释放镜像、注入全套驱动与提取固件，并生成 + **修补 BCD**（根治 `0xc000000e`）：
    ```powershell
-   # 1. 释放 Windows 11 ARM64 专业版到 4Kn VHDX (W:)
+   # 1. 释放 Windows 11 ARM64 专业版到 W:
    dism /Apply-Image /ImageFile:"X:\sources\install.wim" /Index:6 /ApplyDir:W:\
 
-   # 2. 离线批量预注入 Release 中的全套开源驱动（GPU/触摸/音频/电源/传感器/性能/USB/蓝牙/按键/5G网卡）
+   # 2. 离线批量注入全套驱动（Adreno740 v2.19.26.2 + ICD JSON / QcomIris v2.7.0.0 / SM8550Perf v2.3.5.0 等）
    dism /Image:W:\ /Add-Driver /Driver:"D:\WoA-socrates\drivers" /Recurse /ForceUnsigned
 
-   # 3. 预置 5G 基带常驻驱动与提取好的高通专有固件
+   # 3. 预置 5G 常驻驱动与全部 6 组已提取的高通固件
    Copy-Item -Force D:\WoA-socrates\drivers\SocratesModem\SocratesModem.sys W:\Windows\System32\drivers\
    Copy-Item -Force D:\WoA-socrates\drivers\SocratesModem\socrates_modem_ctl.exe W:\Windows\System32\
-   Copy-Item -Recurse -Force .\socrates_fw_extracted\socrates_modem W:\Windows\System32\drivers\
-   Copy-Item -Recurse -Force .\socrates_fw_extracted\socrates_adsp  W:\Windows\System32\drivers\
+   foreach ($sub in @("socrates_modem","socrates_adsp","socrates_persist","adreno740","qca","WinShengFw")) {
+       if (Test-Path ".\socrates_fw_extracted\$sub") {
+           Copy-Item -Recurse -Force ".\socrates_fw_extracted\$sub" "W:\Windows\System32\drivers\"
+       }
+   }
    Copy-Item -Recurse -Force D:\WoA-socrates W:\WoA-socrates
+   Copy-Item -Recurse -Force .\socrates_fw_extracted W:\WoA-socrates\socrates_fw_extracted
 
-   # 4. 生成 ARM64 EFI 引导并开启测试签名
+   # 4. 离线提前部署局域网 WinRM（可选同时预制本地管理员并跳过 OOBE 强制联网）
+   #    说明：仅用于微软官方支持的离线创建本地账号（不包含任何激活绕过，系统激活请在联网后使用自身正版授权）。
+   #    - 选项 4a（不预制用户，手动走 OOBE，仅开机自动开启本地子网 WinRM TCP 5985）：
+   python D:\WoA-socrates\tools\Prepare-OfflineWinRM.py --win-root W:\
+   #    - 选项 4b（可选：离线预制自定义本地管理员并跳过 OOBE；请务必替换为你的自定义用户名/密码，绝勿使用弱密码！
+   #              首登完成后脚本会自动删除 Unattend.xml 与临时热点 XML，不留明文密码）：
+   # python D:\WoA-socrates\tools\Prepare-OfflineWinRM.py --win-root W:\ `
+   #   --username <YOUR_USERNAME> --password <YOUR_PASSWORD> `
+   #   --wifi-ssid <HOTSPOT_SSID> --wifi-password <HOTSPOT_PASSWORD>
+
+   # 5. 生成 ARM64 EFI 引导并开启测试签名
    bcdboot W:\Windows /s Y: /f UEFI
    bcdedit /store Y:\EFI\Microsoft\Boot\BCD /set "{default}" testsigning on
    bcdedit /store Y:\EFI\Microsoft\Boot\BCD /set "{default}" nointegritychecks on
 
-   # 5. 将 Y:\EFI 打包为 esp_efi.tar（随后推送到手机 winesp 分区）
+   # 6. 【关键！】将 BCD 内电脑 VHDX 的 GUID 修补为手机真实 GPT GUID（否则必报 0xc000000e！）
+   cmd /c "adb exec-out \"su -c 'dd if=/dev/block/sda bs=4096 count=8 2>/dev/null'\" > .\phone-gpt-head.bin"
+   python D:\WoA-socrates\tools\read-phone-gpt-guids.py .\phone-gpt-head.bin
+   python D:\WoA-socrates\tools\patch-bcd.py Y:\EFI\Microsoft\Boot\BCD .\BCD-patched --gpt-head .\phone-gpt-head.bin
+   Copy-Item -Force .\BCD-patched Y:\EFI\Microsoft\Boot\BCD
+
+   # 7. 打包 Y:\EFI 为 esp_efi.tar
    tar -cf .\esp_efi.tar -C Y:\ EFI
    ```
-3. 将 4Kn VHDX 在 `diskpart` 中设为 `offline disk`（保持挂载但脱机，以便只读读取裸分区偏移与长度，确保 NTFS 引导扇区 `OEM="NTFS    "` 且 `BytesPerSector=4096`）。
+   > 🔒 **安全提醒**：若使用上述选项 4a/4b 开启了本地子网 WinRM，在完成首次驱动安装与远程验收后，请按需修改本地管理员密码，并在手机管理员 PowerShell 中运行 `C:\WoA-socrates\tools\Disable-WinRM.ps1` 关闭 WinRM。
+3. 记下 `W:` 所在磁盘号、分区起始偏移与字节长度（`Get-Partition -DriveLetter W | Format-List DiskNumber,Offset,Size`），随后在 `diskpart` 中将该 4Kn VHDX 设为 `offline disk`。
 
 #### 步骤 2：在 Android（Root）或 Recovery 中经 ADB 流式直写到手机 UFS
-1. **部署 EFI 引导到 `winesp`**：
+1. **部署 EFI 引导到 `winesp`**（已用 `-s 1` 格式化）：
    ```bash
    adb push esp_efi.tar /data/local/tmp/esp_efi.tar
    adb shell "su -c 'mkdir -p /data/local/tmp/mnt_esp && mount -t vfat /dev/block/by-name/winesp /data/local/tmp/mnt_esp && rm -rf /data/local/tmp/mnt_esp/EFI && tar -xf /data/local/tmp/esp_efi.tar -C /data/local/tmp/mnt_esp && sync && umount /data/local/tmp/mnt_esp && rm -f /data/local/tmp/esp_efi.tar'"
    ```
-   *(注：若在 Recovery 下已是 root shell，可去掉 `su -c` 直接执行。)*
-2. **通过 `adb forward` + `gzip -1` 流式写入 4Kn NTFS 分区到 `win11`**：
-   - 手机端监听端口并解压直写块设备：
+2. **通过 `adb forward` + `tools\stream_win11.py` 流式写入 4Kn NTFS 分区到 `win11`**：
+   - 终端 1（手机端接收）：
      ```bash
      adb forward tcp:19877 tcp:19877
      adb shell "su -c 'nc -l -p 19877 | gzip -d > /dev/block/by-name/win11 && sync && echo WIN11_STREAM_OK'"
      ```
-   - 电脑端使用 Python 从脱机 4Kn VHDX 的 NTFS 分区起始偏移按 4 MB 分块读取，`zlib`（`level=1, wbits=16+MAX_WBITS`）实时压缩发送到 `127.0.0.1:19877`，流式写完后等待手机端输出 `WIN11_STREAM_OK`。
-3. 首次进入 Windows 11 后，在管理员命令行执行一次 `diskpart` → `select volume C` → `extend` 即可把 24 GiB 文件系统秒级扩展到整个 100–150 GB 的 `win11` 分区，并运行一次 `C:\WoA-socrates\Install-SocratesDrivers.ps1` 补齐测试公钥证书与 `SocratesModem` 自启服务。
+   - 终端 2（电脑端管理员终端发送）：
+     ```powershell
+     python D:\WoA-socrates\tools\stream_win11.py <DISK_NUMBER> <OFFSET_BYTES> <SIZE_BYTES>
+     ```
+   等待终端 1 输出 `WIN11_STREAM_OK`。
+   > 💡 **进度排查提示**：流式写入耗时较长（视 USB 速率通常需数分钟），期间可在电脑端打开**任务管理器 → 性能**，观察存放 `win11.vhdx` 的磁盘是否存在持续读取活动；如果磁盘读写长时间归零且终端进度停止刷新、但迟迟未出现 `WIN11_STREAM_OK`，说明传输链路可能已中断，需终止并重新执行本步。
+3. 首次进入 Windows 11 后，在管理员命令行执行 **`extend filesystem`**（注意**不是 `extend`**！详见 [`ESP-BCD-DISKPART-FIXES.md`](ESP-BCD-DISKPART-FIXES.md)）把 24 GiB 文件系统扩展到整个 `win11` 分区：
+   ```cmd
+   diskpart
+   select volume C
+   extend filesystem
+   exit
+   ```
 
 ---
 
 ### 方式二（备选）：USB 大容量存储（MSC）直连部署
-若手机已进入支持 USB MSC 的 Recovery/Mass Storage 模式，在电脑磁盘管理中将 `winesp` 分配为 `Y:`、`win11` 分配为 `W:`，然后直接执行：
-```powershell
-dism /Apply-Image /ImageFile:"X:\sources\install.wim" /Index:6 /ApplyDir:W:\
-dism /Image:W:\ /Add-Driver /Driver:"D:\WoA-socrates\drivers" /Recurse /ForceUnsigned
-bcdboot W:\Windows /s Y: /f UEFI
-bcdedit /store Y:\EFI\Microsoft\Boot\BCD /set "{default}" testsigning on
-bcdedit /store Y:\EFI\Microsoft\Boot\BCD /set "{default}" nointegritychecks on
-Copy-Item -Recurse -Force .\socrates_fw_extracted\socrates_modem W:\Windows\System32\drivers\
-Copy-Item -Recurse -Force .\socrates_fw_extracted\socrates_adsp  W:\Windows\System32\drivers\
-Copy-Item -Recurse -Force D:\WoA-socrates W:\WoA-socrates
-```
+若手机已进入支持 USB MSC 的模式，将 `winesp` 分配为 `Y:`、`win11` 分配为 `W:`，执行上述步骤 1 的 `dism` / `bcdboot` / `bcdedit` / 拷贝固件步骤即可（直接对真机 UFS 执行 `bcdboot` 时 GUID 已指向真机，若仍遇到 `0xc000000e` 可同样用 `tools\patch-bcd.py` 修补）。
 
 ---
 
 ## 六、引导进入 Windows 11 并一键安装驱动
 
-### 1. 临时引导进入 Windows（推荐，不覆盖安卓 boot）
-手机重启进入 Fastboot（`adb reboot bootloader`），在电脑运行：
+### 1. 临时引导进入 Windows（推荐，不覆盖安卓 `boot`）
+手机进入 Fastboot（`adb reboot bootloader`），按机型与底包选择镜像：
 ```bash
+# 通用安全默认（8G / 12G / 16G 全部可用，不挑底包版本）
 fastboot boot D:\WoA-socrates\uefi\UEFI-socrates-v0.7-safe8g-windows.img
-```
-首次开机进入 Windows 11 OOBE 完成基础设置（若未联网可在 OOBE 界面按 `Shift+F10` 输入 `OOBE\BYPASSNRO` 跳过联网账号）。
 
-### 2. 一键安装全套驱动（含 5G 双卡基带）
+# 实验性 12G 镜像（仅限 12G/16G 机型，且要求已刷入官方停更最新底包；8G 机型严禁使用！）
+fastboot boot D:\WoA-socrates\uefi\UEFI-socrates-v0.7-12g-experimental-windows.img
+```
+首次进入 OOBE 若选择不预制用户且希望离线创建本地账号（不强制登录微软在线账号；激活由联网后使用正版授权完成）：
+- 在 OOBE 界面按 `Shift+F10` 打开命令行（**操作提示**：物理快捷键需通过 OTG 转接头或 USB-C 拓展坞外接键盘；若身边没有外接键盘，可点击屏幕右下角「辅助功能」图标开启**屏幕键盘**来触发 `Shift+F10` 并输入命令）：
+  - **Windows 11 25H2 及新版构建（部分已移除 `BypassNRO.cmd`）**：输入 `start ms-cxh:localonly` 直接呼出本地账号创建页；
+  - **Windows 11 24H2 及旧版构建**：输入 `OOBE\BYPASSNRO` 重启后选择「我没有 Internet 连接」创建本地账号。
+- 若需手动兜底开启 WinRM 远程接管，在桌面管理员 PowerShell 运行 `C:\WoA-socrates\tools\Enable-WinRM.ps1`（或依次执行 `Set-NetConnectionProfile -NetworkCategory Private`、`Enable-PSRemoting -Force`、`winrm set winrm/config/service/auth '@{Basic="true"}'`）。
+
+### 2. 一键安装全套驱动（含固件校验、Iris MFT、5G 双卡、四摄、传感器）
 进入桌面后，打开 **管理员 PowerShell** 执行：
 ```powershell
 cd C:\WoA-socrates
@@ -232,13 +261,15 @@ Set-ExecutionPolicy Bypass -Scope Process -Force
 .\Install-SocratesDrivers.ps1
 ```
 脚本会自动完成：
-1. 校验并开启 `testsigning`；
-2. 导入测试签名公钥证书至 `Root` 与 `TrustedPublisher`；
-3. 按顺序安装 GPU（Adreno 740）、触摸、ADSP、音频、电源电池、传感器、性能调度、USB、蓝牙、按键驱动；
-4. 部署 `SocratesModem.sys`（配置为 `AUTO_START`）并安装 `SocratesNet`（MBBCx 1.0 + MBIMEx 2.0 5G 蜂窝网卡）；
-5. 部署原生四摄驱动到 `C:\K60CamHal\`（`K60CamHal.sys` 设为 `AUTO_START`）并持久化注册全部 4 颗 Windows 11 虚拟相机（后置 `90°`、前置 `0°`）。
+1. 将包旁 `socrates_fw_extracted\` 内的全部 6 组固件部署到 `C:\Windows\System32\drivers\`；
+2. 开启 `testsigning` 并导入测试签名公钥证书至 `Root` 与 `TrustedPublisher`；
+3. 按顺序安装 GPU（`Adreno740 v2.19.26.2` + 两个 `freedreno_icd.*.json`）、触摸、ADSP、音频、电源电池、传感器、性能调度（`SM8550Perf v2.3.5.0`）、USB、蓝牙、按键及视频编解码（`QcomIris v2.7.0.0`），并自动 `regsvr32 /s` 注册 64/32 位 `WinQcomIrisMft` COM 组件；
+4. 部署 `SocratesModem.sys`（`AUTO_START`）与 `SocratesNet`（5G MBBCx）；
+5. 部署原生四摄到 `C:\K60CamHal\` 并持久化注册 4 颗虚拟相机；
+6. 自动调用 `tools\enable-socrates-sensors.ps1` 创建 `ROOT\QcomSensors` 设备节点，激活 ALS 环境光与 3D 加速度计自动旋转；
+7. 末尾执行 **18 项固件与 Vulkan ICD 完整性检查**，如有遗漏直接列出路径。
 
-完成后**重启手机**，再次执行 `fastboot boot UEFI-socrates-v0.7-safe8g-windows.img` 冷启进入 Windows 11 即可启用全部硬件。
+完成后**重启手机**，再次 `fastboot boot` 冷启进入 Windows 11 即可启用全部硬件。
 
 ---
 
@@ -246,87 +277,68 @@ Set-ExecutionPolicy Bypass -Scope Process -Force
 
 ### 1. 5G 蜂窝、双卡与四摄相机验证
 ```powershell
-# 查看基带注网、频段、RSRP/SNR 与双槽脱敏运营商状态
 socrates_modem_ctl.exe status
-
-# 查看 Windows 原生双卡槽状态与 5G 制式
 netsh mbn show slotstatus interface=*
 netsh mbn show connection interface=*
-
-# 切换 SIM 1 / SIM 2（也可直接在 设置 -> 网络和 Internet -> 蜂窝网络 切换）
 C:\WoA-socrates\tools\Switch-CellularSim.ps1 -Slot 1
-C:\WoA-socrates\tools\Switch-CellularSim.ps1 -Slot 2
-
-# 验证原生四摄（DMA slots=3、四摄枚举、_PLD 方向持久化与 10/10 扩展控制）
 C:\WoA-socrates\tools\Verify-K60Camera.ps1
 ```
 
-### 2. Wi-Fi 7 (`WCN7850` / `PCI\VEN_17CB&DEV_1107`) 驱动来源与安装
-本机已实测通过的 Wi-Fi 7 驱动为 **Qualcomm `qcwlanhmt8380` `1.0.4458.2600`（`2025/10/16`，微软官方 WHQL 签名）**。因属于高通闭源驱动，本仓库不直接二次打包，请通过以下上游来源获取：
-- **来源 1（最方便，已验证同版本）**：前往上游 [SharkyWoA/UEFI-sheng Releases](https://github.com/SharkyWoA/UEFI-sheng/releases) 下载对应发行包，取出其中的 `drivers/QcomWcn7850Wifi/`（内含 `qcwlanhmt8380.inf` / `.sys` / `.cat`）；
-- **来源 2（微软官方渠道）**：在 [Microsoft Update Catalog](https://www.catalog.update.microsoft.com/Search.aspx?q=Qualcomm+FastConnect+7800) 搜索 `Qualcomm FastConnect 7800`（ARM64 / `hmt8380`、`1.0.4458.2600` 或更新版本）；
-- **来源 3（开源替代）**：[UniXNU/Ath12kWifi](https://github.com/UniXNU/Ath12kWifi)。
+### 2. Wi-Fi 7 (`WCN7850` / `PCI\VEN_17CB&DEV_1107`) 补装说明
+如在第一章准备阶段尚未前置放入 Wi-Fi 7 驱动（推荐 [SharkyWoA/SharkyWoA-sheng Releases](https://github.com/SharkyWoA/SharkyWoA-sheng/releases) 发行包内 `dist/drivers/QcomWcn7850Wifi/`、`qcwlanhmt8380` `1.0.4458.2600` WHQL 签名版，或 [Microsoft Update Catalog](https://www.catalog.update.microsoft.com/Search.aspx?q=Qualcomm+FastConnect+7800)，开源备选 [UniXNU/Ath12kWifi](https://github.com/UniXNU/Ath12kWifi)），进系统后可随时在管理员终端补装：
 
-获取后将其放入 `C:\WoA-socrates\drivers\QcomWcn7850Wifi\`，或在管理员终端执行：
 ```powershell
 pnputil /add-driver .\QcomWcn7850Wifi\qcwlanhmt8380.inf /install
 ```
 
-### 3. 双启动菜单镜像合成制作（保留你自己的 Root / KernelSU / Magisk）
+### 3. 双启动菜单镜像合成制作（保留你的 Root / KernelSU / Magisk）
 
-本仓库提供无损、可逆的单槽双启动合成工具 [tools/patch_socrates_dualboot.py](../tools/patch_socrates_dualboot.py)，可将**任意原厂 / KernelSU / Magisk 修补过的 Android `boot_a.img`** 与 512 字节 `BootShim.Dualboot.bin`（PMK8550 SDAM2 `SHKY` 邮箱）及 3 MiB `SILICIUM_UEFI_socrates_v07_safe8g_dualboot.fd`（修复 8G/12G 静态兜底越界）合成为带开机菜单的 `boot_a_socrates_dualboot.img`：
-
-1. **提取你当前正在使用的 `boot_a.img`**（Android Root 下执行）：
-   ```bash
-   adb shell "su -c 'cat /dev/block/by-name/boot_a'" > boot_a_mine.img
+1. **字节安全提取你当前正在使用的 `boot_a.img`**（在 Windows `cmd.exe` 中使用 `adb exec-out`！）：
+   ```cmd
+   adb exec-out "su -c 'cat /dev/block/by-name/boot_a'" > boot_a_mine.img
    ```
-2. **在电脑上合成双启动镜像**（使用 `v1.1.0` 包内 `uefi\BootShim.Dualboot.bin` 与修复版 `uefi\SILICIUM_UEFI_socrates_v07_safe8g_dualboot.fd`）：
+2. **在电脑上合成双启动镜像**：
    ```bash
+   # 通用安全默认（8G/12G/16G 全底包通用）
    python tools/patch_socrates_dualboot.py \
      --orig boot_a_mine.img \
      --shim uefi/BootShim.Dualboot.bin \
      --fd   uefi/SILICIUM_UEFI_socrates_v07_safe8g_dualboot.fd \
      --out  boot_a_socrates_dualboot.img
-   ```
-   *(注：脚本自带头校验，要求输入为 SM8550 Android Boot Image v4 且内核为未压缩 ARM64 `Image`；如需还原，可运行 `python tools/patch_socrates_dualboot.py --unpatch ...` 无损恢复原 `boot_a.img`。)*
-3. **先临时启动验证，确认正常再永久刷入**：
-   ```bash
-   # 先临时测试（不改写分区，安全！）
-   fastboot boot boot_a_socrates_dualboot.img
 
-   # 确认双启动菜单可正常选进 Android 与 Windows 后，再刷入 boot_a（或当前活动槽位）
-   fastboot flash boot_a boot_a_socrates_dualboot.img
+   # 实验性 12G（仅限 12G/16G 机型且要求官方停更最新底包！）
+   python tools/patch_socrates_dualboot.py \
+     --orig boot_a_mine.img \
+     --shim uefi/BootShim.Dualboot.bin \
+     --fd   uefi/SILICIUM_UEFI_socrates_v07_12g_experimental_dualboot.fd \
+     --out  boot_a_socrates_dualboot_12g.img
    ```
-   - **开机按键操作**：开机出现双启动菜单时，使用**音量键**选择 Android / Windows 11，按**电源键**确认进入。
+3. **先 `fastboot boot` 临时测试，确认双系统均可正常进入后再 `fastboot flash boot_a`**。
 
 ---
 
 ### 4. 回切安卓 / 还原原厂分区表 + 格式化全步骤（退回单系统安卓）
 
-- **仅临时回切安卓**：
-  - 临时引导模式：在 Windows 中直接点「重启」即可自动回到 Android；
-  - 双启动菜单模式：重启后在开机菜单选择 Android 即可。
-- **彻底卸载 Windows、还原原厂单系统完整容量（GPT 还原 + 格式化）**：
-  > ⚠️ 此操作会清空 `userdata` 与 `win11` 内的全部数据，请提前备份个人文件！
-  1. **还原原厂 `boot_a`（如曾刷入双启动镜像）**：
-     ```bash
-     fastboot flash boot_a backup_socrates/boot_a_orig.img
-     ```
-  2. **还原原厂 GPT 分区表（恢复 32 分区完整容量 `userdata`）**：
-     ```bash
-     fastboot flash partition:0 backup_socrates/gpt_both0_stock.bin
-     fastboot reboot bootloader
-     ```
-  3. **重新格式化 `userdata` 使安卓识别满容量**：
-     - 方式 A（Fastboot 直接格式化）：
-       ```bash
-       fastboot format:f2fs userdata
-       fastboot reboot
-       ```
-     - 方式 B（进 Recovery 格式化）：
-       ```bash
-       fastboot reboot recovery
-       # 在 TWRP / OrangeFox 中选择「清除 -> 格式化 Data 分区（输入 yes）」，或经 adb shell 执行：
-       # mkfs.f2fs -f -O extra_attr,inode_checksum,sb_checksum,compression /dev/block/by-name/userdata
-       ```
-  4. **开机核验**：进入安卓后在「设置 → 存储」确认已恢复原厂完整容量，基带/IMEI/双卡正常。
+> ⚠️ 彻底还原会清空 `userdata` 与 `win11` 内全部数据，请提前备份个人文件！
+1. 还原原厂 `boot_a`：`fastboot flash boot_a backup_socrates/boot_a_orig.img`
+2. 还原原厂 GPT：`fastboot flash partition:0 backup_socrates/gpt_both0_stock.bin && fastboot reboot bootloader`
+3. 格式化满容量 `userdata`：`fastboot format:f2fs userdata && fastboot reboot`（或在 TWRP 选择「格式化 Data 分区」）。
+
+---
+
+### 5. 安装验收完成后彻底关闭 WinRM（推荐，保障日常联网安全）
+
+如之前在离线预配置阶段开启了 WinRM，且后续没有频繁通过电脑远程调试或推送驱动更新的需求，**强烈建议立即关闭 WinRM 服务并禁用 TCP `5985` 入站防火墙规则**，以消除日常连接公共 Wi-Fi / 公司网 / 校园网时的同网段扫描与暴露风险（零重启成本，日后需要远程调试时随时运行 `C:\WoA-socrates\tools\Enable-WinRM.ps1` 或 `Enable-PSRemoting -Force` 即可重新打开）：
+
+在手机管理员 PowerShell 中运行包内脚本：
+```powershell
+C:\WoA-socrates\tools\Disable-WinRM.ps1
+```
+或直接执行以下 4 行命令：
+```powershell
+Disable-PSRemoting -Force
+Stop-Service WinRM -Force
+Set-Service WinRM -StartupType Disabled
+Disable-NetFirewallRule -DisplayGroup "Windows Remote Management"
+```
+*(注：若在远程 WinRM 会话中执行上述命令，当前连接会立即断开，属正常现象；若选择保留 WinRM，请务必为本地管理员设置强密码，并确保所有公共 Wi-Fi 保持为 `Public` 网络配置文件。)*

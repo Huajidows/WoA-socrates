@@ -1,0 +1,43 @@
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider    = %ManufacturerName%
+DriverVer   = 12/28/2026,2.3.5.0
+CatalogFile = SM8550Perf.cat
+PnpLockdown = 1
+
+[SourceDisksNames]
+1 = %ManufacturerName%
+
+[SourceDisksFiles]
+SM8550Perf.sys = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[Manufacturer]
+%ManufacturerName% = Standard,NTARM64
+
+[Standard.NTARM64]
+%DeviceDesc% = SM8550Perf_Inst, ACPI\SHNG0001
+
+[SM8550Perf_Inst.NT]
+CopyFiles = SM8550Perf_Copy
+
+[SM8550Perf_Copy]
+SM8550Perf.sys
+
+[SM8550Perf_Inst.NT.Services]
+AddService = SM8550Perf, 0x00000002, SM8550Perf_Service
+
+[SM8550Perf_Service]
+DisplayName    = %DeviceDesc%
+ServiceType    = 1
+StartType      = 3
+ErrorControl   = 1
+ServiceBinary  = %13%\SM8550Perf.sys
+
+[Strings]
+ManufacturerName = "Sheng"
+DeviceDesc       = "Qualcomm SM8550 EPSS DVFS & TSENS Thermal Governor"

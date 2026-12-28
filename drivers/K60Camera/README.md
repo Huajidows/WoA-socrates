@@ -54,7 +54,7 @@ Windows 11 相机 / 微信 / 浏览器 / OBS
    SM8550 Titan 780 CAMSS + 四摄 + DW9825A VCM + PM8550 MVFlash
 ```
 
-更底层的寄存器、时钟、DMA、IMX800 `CCIF_VIOLATION` 根治方案与移植要点请参阅 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
+更底层的寄存器、时钟、DMA、IMX800 `CCIF_VIOLATION` 根治方案与移植要点请参阅 [ARCHITECTURE.md](ARCHITECTURE.md)。
 
 ---
 
@@ -134,4 +134,4 @@ MINGW_CXX=/path/to/aarch64-w64-mingw32-clang++ SIGN_CERT=/path/to/cert.pem SIGN_
 
 ## 开源协议
 
-本项目基于 [BSD-2-Clause-Patent](LICENSE) 协议开源。
+本项目基于 [BSD-2-Clause-Patent](../../LICENSE) 协议开源。

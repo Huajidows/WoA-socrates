@@ -1,0 +1,39 @@
+--- /home/vm/k60pro-woa/upstream_20261228/Adreno740-UMD-Mesa/overlay/src/freedreno/drm/wddm/fd_wddm.c	2026-12-28 02:20:22.502727179 +0800
++++ /home/vm/k60pro-woa/umd_build_p1/mesa27/src/freedreno/drm/wddm/fd_wddm.c	2026-12-28 02:36:22.291823272 +0800
+@@ -1255,6 +1255,8 @@
+       (PFND3DKMT_CLOSEADAPTER)GetProcAddress(gdi32, "D3DKMTCloseAdapter");
+    PFND3DKMT_ESCAPE pfnEscape =
+       (PFND3DKMT_ESCAPE)GetProcAddress(gdi32, "D3DKMTEscape");
++   PFND3DKMT_QUERYADAPTERINFO pfnQueryAdapterInfo =
++      (PFND3DKMT_QUERYADAPTERINFO)GetProcAddress(gdi32, "D3DKMTQueryAdapterInfo");
+ 
+    if (!pfnCreateDev || !pfnDestroyDev || !pfnCloseAdapter || !pfnEscape) {
+       FreeLibrary(gdi32);
+@@ -1279,6 +1281,27 @@
+                   if (!ha)
+                      continue;
+                   if (!matchedAdapter) {
++                     /* Skip display-only / IndirectDisplay virtual adapters (e.g. MttVDD) whose
++                      * RenderSupported bit (bit 0) is 0; dxgkrnl forwards driver-private escapes
++                      * on them to Adreno 740, which would falsely match before the real GPU. */
++                     bool is_render = true;
++                     if (pfnQueryAdapterInfo) {
++                        uint32_t atype = 0u;
++                        D3DKMT_QUERYADAPTERINFO qai;
++                        memset(&qai, 0, sizeof(qai));
++                        qai.hAdapter = ha;
++                        qai.Type = 15u; /* KMTQAITYPE_ADAPTERTYPE */
++                        qai.pPrivateDriverData = &atype;
++                        qai.PrivateDriverDataSize = sizeof(atype);
++                        if (NT_SUCCESS(pfnQueryAdapterInfo(&qai)) && (atype & 1u) == 0u) {
++                           is_render = false;
++                        }
++                     }
++                     if (!is_render) {
++                        D3DKMT_CLOSEADAPTER ca = { ha };
++                        pfnCloseAdapter(&ca);
++                        continue;
++                     }
+                      D3DKMT_CREATEDEVICE cd;
+                      memset(&cd, 0, sizeof(cd));
+                      cd.hAdapter = ha;

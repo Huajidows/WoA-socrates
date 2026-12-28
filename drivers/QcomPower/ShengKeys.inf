@@ -1,0 +1,46 @@
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = HIDClass
+ClassGuid   = {745a17a0-74d3-11d0-b6fe-00a0c90f57da}
+Provider    = %ProviderName%
+DriverVer   = 12/24/2026,2.4.0.0
+CatalogFile = ShengKeys.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%
+
+[SourceDisksFiles]
+ShengKeys.sys = 1
+
+[Manufacturer]
+%ManufacturerName% = Models,NTARM64
+
+[Models.NTARM64]
+%DeviceName% = ShengKeys_Inst, ACPI\SHNG0007
+
+[ShengKeys_Inst.NT]
+CopyFiles = ShengKeys_Copy
+
+[ShengKeys_Copy]
+ShengKeys.sys
+
+[ShengKeys_Inst.NT.Services]
+AddService = ShengKeys, 0x00000002, ShengKeys_Service
+
+[ShengKeys_Service]
+DisplayName   = %ServiceDesc%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %13%\ShengKeys.sys
+
+[Strings]
+ProviderName     = "Sheng"
+ManufacturerName = "Qualcomm / Xiaomi Pad 6S Pro"
+DiskName         = "Sheng Physical Keys Driver Disk"
+DeviceName       = "Xiaomi Pad 6S Pro Physical Power & Volume Buttons (PDC SPI 481)"
+ServiceDesc      = "Sheng Zero-Polling SPMI Physical Buttons HID Minidriver"

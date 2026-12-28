@@ -1,0 +1,41 @@
+diff --git a/a740_device.c b/a740_device.c
+index e7e68cb..729f2c2 100644
+--- a/a740_device.c
++++ b/a740_device.c
+@@ -691,6 +691,13 @@ VOID APIENTRY a740_destroy_device(D3D10DDI_HDEVICE hDevice) {
+     if (device->base.pDev2) { ID3D11Device2_Release(device->base.pDev2); device->base.pDev2 = NULL; }
+     if (device->base.pDev1) { ID3D11Device1_Release(device->base.pDev1); device->base.pDev1 = NULL; }
+ 
++    if (device->hNode1VirtualCtx && device->base.KTCallbacks.pfnDestroyContextCb) {
++        D3DDDICB_DESTROYCONTEXT dc = {0};
++        dc.hContext = device->hNode1VirtualCtx;
++        device->base.KTCallbacks.pfnDestroyContextCb(device->base.hRTDevice.handle, &dc);
++        device->hNode1VirtualCtx = NULL;
++    }
++
+     if (device->base.hKMContext && device->base.KTCallbacks.pfnDestroyContextCb) {
+         D3DDDICB_DESTROYCONTEXT dc = {0};
+         dc.hContext = device->base.hKMContext;
+@@ -1237,6 +1244,22 @@ HRESULT APIENTRY a740_create_device(
+         *pArgs->ppfnRetrieveSubObject = a740_d11_retrieve_sub_object;
+     }
+ 
++    /* Pre-create lightweight WDDM Node 1 virtual context so DXGI Desktop Duplication
++     * (IDXGIOutputDuplication::ReleaseFrame / AcquireNextFrame) succeeds natively without proxy DLL. */
++    if (!device->hNode1VirtualCtx &&
++        pArgs->Interface >= D3DWDDM2_0_DDI_INTERFACE_VERSION &&
++        device->base.KTCallbacks.pfnCreateContextVirtualCb &&
++        device->base.hRTDevice.handle) {
++        D3DDDICB_CREATECONTEXTVIRTUAL ccv;
++        memset(&ccv, 0, sizeof(ccv));
++        ccv.NodeOrdinal    = 1u;
++        ccv.EngineAffinity = 1u;
++        if (SUCCEEDED(device->base.KTCallbacks.pfnCreateContextVirtualCb(
++                device->base.hRTDevice.handle, &ccv))) {
++            device->hNode1VirtualCtx = ccv.hContext;
++        }
++    }
++
+ wire_dxgi:
+     /* Wire DXGI 1.0..1.5 DDI callbacks (including Present1 + MPO so zero slots remain NULL) */
+     const char *dxgi_tier = "none";
