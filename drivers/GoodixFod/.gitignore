@@ -1,0 +1,7 @@
+# Proprietary / device-specific Goodix firmware, calibration and enrolled templates.
+# They must never be committed to the repository.
+firmware/
+goodix_persist/
+goodix_state/
+*.so
+*.elf
