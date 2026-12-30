@@ -182,15 +182,16 @@ Install logs are produced by the callers (the stand-alone test wrapper writes
 5. UAC on an administrator account is a consent-only prompt and does not invoke
    Windows Hello; a standard-user credential prompt was not tested.
 
-The older SocratesFpWbdi test build was verified on a retail Redmi K60 Pro for
-two-finger enrollment, Windows Hello unlock, zero-swipe lock screen, sleep/resume and
-cold-boot unlock. The first GoodixFod **0.4.0** test-signed package installed cleanly
-and authenticated the existing templates, but a new enrollment was rejected by the TA
-with status `0x3EF` (1007, `GF_ERROR_FINGER_GROUP_FULL`): after fingerprints had been
-deleted in Settings, the TA still held five templates while WinBio storage had fewer
-records.
+The older SocratesFpWbdi test build was verified on a retail Redmi K60 Pro running
+Windows 11 ARM64 26H2 for two-finger enrollment, Windows Hello unlock, zero-swipe lock
+screen, sleep/resume and cold-boot unlock. The first GoodixFod **0.4.0** test-signed
+package installed cleanly and authenticated the existing templates, but a new
+enrollment was rejected by the TA with status `0x3EF` (1007,
+`GF_ERROR_FINGER_GROUP_FULL`): after fingerprints had been deleted in Settings, the TA
+still held five templates while WinBio storage had fewer records.
 
-The **0.4.1** test-signed package (a3) was then verified on the same device:
+The **0.4.1** test-signed package (a3) was then tested on the same device running
+Windows 11 ARM64 26H2:
 
 * after the fingerprints had been deleted in Settings, the first new enrollment logged
   `WBDI: ENUMERATE count/hr=5`, removed all five orphan TA templates (`REMOVE rc=0`,
