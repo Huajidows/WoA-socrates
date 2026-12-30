@@ -43,6 +43,8 @@
 #define IOCTL_BFP_DISCARD_ENROLL          CTL_CODE(FILE_DEVICE_BIOMETRIC, 0x804u, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_BFP_IDENTIFY                CTL_CODE(FILE_DEVICE_BIOMETRIC, 0x805u, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_BFP_VALIDATE_CAPTURE        CTL_CODE(FILE_DEVICE_BIOMETRIC, 0x806u, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_BFP_ENUMERATE               CTL_CODE(FILE_DEVICE_BIOMETRIC, 0x807u, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_BFP_REMOVE_FINGER           CTL_CODE(FILE_DEVICE_BIOMETRIC, 0x808u, METHOD_BUFFERED, FILE_ANY_ACCESS)
 
 /* GUID_DEVINTERFACE_BIOMETRIC_READER = {E2B5183A-99EA-4CC3-AD6B-80CA8D715B80} */
 typedef struct _WS_GUID {
@@ -236,6 +238,7 @@ typedef struct _WS_WINBIO_CAPTURE_DATA {
 
 #define BFP_MAX_DATABASE_BYTES (8u * 1024u * 1024u)
 #define BFP_MAX_CANDIDATES     25u
+#define BFP_MAX_ENUM_FINGERS   10u
 #define SOC_MAX_FINGERS        5u
 
 typedef struct _BFP_CAPTURE_TOKEN {
@@ -305,6 +308,39 @@ typedef struct _BFP_ENROLLMENT_RECORD {
     uint32_t FingerId;
 } BFP_ENROLLMENT_RECORD;
 
+/* WBF TemplateBlob written by IOCTL_BFP_COMMIT_ENROLL and read back by
+ * GoodixFodEngine.dll when reconciling WBF storage against the Goodix TA. */
+#define SOC_ENROLL_MAGIC   0x53465031u /* 'SFP1' */
+#define SOC_ENROLL_VERSION 1u
+
+typedef struct _SOC_ENROLL_MARKER {
+    uint32_t Magic;
+    uint32_t Group;
+    uint32_t FingerId;
+    uint32_t Version;
+} SOC_ENROLL_MARKER;
+
+typedef struct _BFP_ENUMERATE_OUT {
+    uint32_t PayloadSize;
+    int32_t  WinBioHresult;
+    uint32_t GfError;
+    uint32_t Count;
+    uint32_t Gids[BFP_MAX_ENUM_FINGERS];
+    uint32_t Fids[BFP_MAX_ENUM_FINGERS];
+} BFP_ENUMERATE_OUT;
+
+typedef struct _BFP_REMOVE_FINGER_IN {
+    uint32_t PayloadSize;
+    uint32_t GroupId;
+    uint32_t FingerId;
+} BFP_REMOVE_FINGER_IN;
+
+typedef struct _BFP_REMOVE_FINGER_OUT {
+    uint32_t PayloadSize;
+    int32_t  WinBioHresult;
+    uint32_t GfError;
+} BFP_REMOVE_FINGER_OUT;
+
 #pragma pack(pop)
 
 _Static_assert(sizeof(WS_WINBIO_BLANK_PAYLOAD) == 8, "RESET ABI");
@@ -315,5 +351,9 @@ _Static_assert(offsetof(WS_WINBIO_CAPTURE_DATA, CaptureDataBytes) == 20, "captur
 _Static_assert(sizeof(BFP_CAPTURE_BIR) == 104, "capture BIR ABI");
 _Static_assert(sizeof(BFP_ENROLL_STATUS) == 24, "update ABI");
 _Static_assert(sizeof(BFP_ENROLL_COMMIT) == 16, "commit ABI");
+_Static_assert(sizeof(SOC_ENROLL_MARKER) == 16, "enroll marker ABI");
+_Static_assert(sizeof(BFP_ENUMERATE_OUT) == 96, "enumerate ABI");
+_Static_assert(sizeof(BFP_REMOVE_FINGER_IN) == 12, "remove input ABI");
+_Static_assert(sizeof(BFP_REMOVE_FINGER_OUT) == 12, "remove output ABI");
 
 #endif /* GOODIX_FOD_H */

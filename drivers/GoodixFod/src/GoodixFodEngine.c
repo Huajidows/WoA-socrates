@@ -49,6 +49,8 @@ __declspec(dllimport) BOOL __stdcall CloseHandle(HANDLE);
 /* ---- Minimal WBF Engine / Storage Interface ABI (winbio_adapter.h, Win10/11 ARM64) ---- */
 #define WINBIO_ENGINE_INTERFACE_VERSION_1 0x00000001u
 #define WINBIO_ID_TYPE_SID                3u
+#define WINBIO_ID_TYPE_WILDCARD           1u
+#define WINBIO_IDENTITY_WILDCARD          0x25066282u
 
 typedef struct _WS_WINBIO_IDENTITY {
     uint32_t Type;
@@ -375,6 +377,106 @@ static HRESULT match_records(WS_WINBIO_PIPELINE *p, WS_WINBIO_IDENTITY *subject,
     return hr;
 }
 
+/* ---------- Goodix TA orphan-template reconciliation ---------- */
+typedef struct { uint32_t gid; uint32_t fid; } SYNC_STORED_PAIR;
+
+static BOOLEAN sync_parse_marker(const WS_WINBIO_STORAGE_RECORD *rec, SOC_ENROLL_MARKER *out) {
+    if (!rec || !out || !rec->TemplateBlob || rec->TemplateBlobSize != sizeof(SOC_ENROLL_MARKER))
+        return FALSE;
+    SOC_ENROLL_MARKER mk;
+    memcpy(&mk, rec->TemplateBlob, sizeof(mk));
+    if (mk.Magic != SOC_ENROLL_MAGIC || mk.Version != SOC_ENROLL_VERSION || mk.FingerId == 0U)
+        return FALSE;
+    *out = mk;
+    return TRUE;
+}
+
+static BOOLEAN sync_is_empty_hr(HRESULT hr) {
+    return hr == WS_WINBIO_E_DATABASE_NO_RESULTS ||
+           hr == WS_WINBIO_E_DATABASE_NO_SUCH_RECORD ||
+           hr == WS_WINBIO_E_DATABASE_NO_MORE_RECORDS;
+}
+
+/* Reconcile Goodix TA enrolled slots against the WBF storage adapter before
+ * starting a new enrollment.  TA (gid, fid) pairs absent from WBF storage are
+ * removed from the TA, so deleting a fingerprint in Windows Settings frees its
+ * TA slot.  Safety invariant: never remove a TA template unless the complete
+ * WBF storage enumeration succeeded; abort on any storage/format error. */
+static void sync_orphan_ta_templates(WS_WINBIO_PIPELINE *p) {
+    if (!p || !p->StorageInterface) return;
+    WS_WINBIO_STORAGE_INTERFACE *st = p->StorageInterface;
+    if (!st->QueryBySubject || !st->FirstRecord || !st->GetCurrentRecord || !st->NextRecord)
+        return;
+
+    BFP_ENUMERATE_OUT ta;
+    memset(&ta, 0, sizeof(ta));
+    HRESULT hr = send_vendor(p, IOCTL_BFP_ENUMERATE, NULL, 0, &ta, sizeof(ta), NULL);
+    if (hr < 0 || ta.WinBioHresult < 0 || ta.Count == 0U) return;
+    if (ta.Count > BFP_MAX_ENUM_FINGERS) return;
+
+    SYNC_STORED_PAIR stored[BFP_MAX_CANDIDATES];
+    SIZE_T stored_count = 0;
+
+    WS_WINBIO_IDENTITY wildcard;
+    memset(&wildcard, 0, sizeof(wildcard));
+    wildcard.Type = WINBIO_ID_TYPE_WILDCARD;
+    wildcard.Value.Wildcard = WINBIO_IDENTITY_WILDCARD;
+
+    hr = st->QueryBySubject(p, &wildcard, WINBIO_SUBTYPE_ANY);
+    if (sync_is_empty_hr(hr)) {
+        stored_count = 0; /* healthy empty WBF database: every TA slot is an orphan */
+    } else if (hr >= 0) {
+        hr = st->FirstRecord(p);
+        if (sync_is_empty_hr(hr)) {
+            stored_count = 0;
+        } else if (hr >= 0) {
+            for (;;) {
+                WS_WINBIO_STORAGE_RECORD rec;
+                memset(&rec, 0, sizeof(rec));
+                hr = st->GetCurrentRecord(p, &rec);
+                if (hr == WS_WINBIO_E_DATABASE_NO_MORE_RECORDS) break;
+                if (hr < 0) return;
+                SOC_ENROLL_MARKER mk;
+                if (!sync_parse_marker(&rec, &mk)) return;
+                if (stored_count >= BFP_MAX_CANDIDATES) return;
+                stored[stored_count].gid = mk.Group;
+                stored[stored_count].fid = mk.FingerId;
+                stored_count++;
+                hr = st->NextRecord(p);
+                if (hr == WS_WINBIO_E_DATABASE_NO_MORE_RECORDS ||
+                    hr == WS_WINBIO_E_DATABASE_NO_RESULTS ||
+                    hr == WS_WINBIO_E_DATABASE_NO_SUCH_RECORD) break;
+                if (hr < 0) return;
+            }
+        } else {
+            return;
+        }
+    } else {
+        return; /* DB locked/unreadable/corrupt: do not touch TA slots */
+    }
+
+    for (uint32_t i = 0; i < ta.Count; ++i) {
+        uint32_t gid = ta.Gids[i];
+        uint32_t fid = ta.Fids[i];
+        if (fid == 0U) continue;
+        BOOLEAN found = FALSE;
+        for (SIZE_T j = 0; j < stored_count; ++j) {
+            if (stored[j].gid == gid && stored[j].fid == fid) {
+                found = TRUE;
+                break;
+            }
+        }
+        if (found) continue;
+        BFP_REMOVE_FINGER_IN in;
+        in.PayloadSize = (uint32_t)sizeof(in);
+        in.GroupId = gid;
+        in.FingerId = fid;
+        BFP_REMOVE_FINGER_OUT out;
+        memset(&out, 0, sizeof(out));
+        (void)send_vendor(p, IOCTL_BFP_REMOVE_FINGER, &in, sizeof(in), &out, sizeof(out), NULL);
+    }
+}
+
 static HRESULT __stdcall EngVerifyFeatureSet(WS_WINBIO_PIPELINE *p, WS_WINBIO_IDENTITY *id, uint8_t sub,
                                              BOOLEAN *match, uint8_t **payload, SIZE_T *payload_sz,
                                              uint8_t **hash, SIZE_T *hash_sz, uint32_t *reject) {
@@ -429,6 +531,7 @@ static HRESULT __stdcall EngCreateEnrollment(WS_WINBIO_PIPELINE *p) {
         if (hr < 0) return hr;
     }
     reset_context(ctx);
+    sync_orphan_ta_templates(p);
     BFP_BEGIN_ENROLL req = { (uint32_t)sizeof(req), WINBIO_SUBTYPE_NO_INFORMATION };
     HRESULT hr = send_vendor(p, IOCTL_BFP_BEGIN_ENROLL, &req, sizeof(req), NULL, 0, NULL);
     if (hr >= 0) {

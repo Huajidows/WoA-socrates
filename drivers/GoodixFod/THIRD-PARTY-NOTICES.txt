@@ -6,7 +6,10 @@ GoodixFod - third-party notices
 The FOD illumination overlay concept, the LocalSystem-service -> UIAccess broker ->
 multi-desktop overlay architecture, and parts of the broker/UI code in
 src/GoodixFodOverlay.c are adapted from the MIT-licensed project
-spacewar-fingerprint (SpacewarFodOverlay.cxx) by frost-1256:
+spacewar-fingerprint (SpacewarFodOverlay.cxx) by frost-1256.  The TA
+orphan-template reconciliation in src/GoodixFodEngine.c
+(sync_orphan_ta_templates) and the shape of the ENUMERATE/REMOVE vendor IOCTLs
+follow the same project's SyncOrphanTaTemplates/EngineAdapter and WBDI driver:
 
     https://github.com/frost-1256/spacewar-fingerprint
 

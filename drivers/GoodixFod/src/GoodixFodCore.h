@@ -1816,6 +1816,8 @@ static int p_enroll_restart(uint32_t group) {
     rc = p_send_struct(108U);
     st = *(uint32_t *)(pl + 0x0c);
     p_log_kv("enroll restart: cmd(1000,3 enroll) rc=", rc, ((uint64_t)st << 32) | st);
+    if (rc == 0 && st == 1007U)
+        p_log("enroll failed: TA finger group full (1007); orphan TA templates still occupy slots\r\n");
     if (rc != 0 || st != 0) return -1;
     return 0;
 }

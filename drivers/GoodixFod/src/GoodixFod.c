@@ -12,7 +12,7 @@
 #include "GoodixFod.h"
 #include "GoodixFodAbi.h"
 
-#define SOC_VERSION "0.4.0"
+#define SOC_VERSION "0.4.1"
 #define SOC_POOL_TAG 0x42574653U /* 'SFWB' */
 #define IRP_MJ_CLEANUP 0x12U
 #ifndef SL_PENDING_RETURNED
@@ -35,13 +35,6 @@ DLLIMPORT NTSTATUS NTAPI IoSetDeviceInterfaceState(PUNICODE_STRING, BOOLEAN);
 DLLIMPORT void     NTAPI RtlFreeUnicodeString(PUNICODE_STRING);
 
 _Static_assert(offsetof(IRP, CancelRoutine) == 0x68, "ARM64 IRP cancellation ABI");
-
-typedef struct _SOC_ENROLL_MARKER {
-    uint32_t Magic;
-    uint32_t Group;
-    uint32_t FingerId;
-    uint32_t Version;
-} SOC_ENROLL_MARKER;
 
 typedef struct _SOC_DEV_EXT {
     PDEVICE_OBJECT    fdo;
@@ -767,6 +760,26 @@ static NTSTATUS soc_start_capture(SOC_DEV_EXT *ext, PIRP irp) {
     return soc_ioctl_result(irp, st, 0);
 }
 
+/* BIO {1000,7} enumerate: +0x1c=count, +0x20+4*i=gid[], +0x48+4*i=fid[]. */
+static int soc_ta_enumerate(BFP_ENUMERATE_OUT *out) {
+    uint8_t *pl = (uint8_t *)g.payload.va;
+    int rc = p_cmd(1000U, 7U, 112U, 0U, FALSE, NULL, "WBDI: cmd(1000,7 enumerate) rc=");
+    uint32_t st = *(uint32_t *)(pl + 0x0c);
+    out->GfError = st;
+    if (rc != 0 || st != 0U) return -1;
+    uint32_t count = *(uint32_t *)(pl + 0x1c);
+    if (count > BFP_MAX_ENUM_FINGERS) {
+        p_log_kv("WBDI: enumerate count out of range=", count, 0);
+        return -1;
+    }
+    out->Count = count;
+    if (count != 0U) {
+        memcpy(out->Gids, pl + 0x20, count * sizeof(uint32_t));
+        memcpy(out->Fids, pl + 0x48, count * sizeof(uint32_t));
+    }
+    return 0;
+}
+
 static NTSTATUS soc_dispatch_ioctl_inner(SOC_DEV_EXT *ext, PIRP irp) {
     PIO_STACK_LOCATION sp = IoGetCurrentIrpStackLocation(irp);
     ULONG code = sp->Parameters.DeviceIoControl.IoControlCode;
@@ -903,6 +916,57 @@ static NTSTATUS soc_dispatch_ioctl_inner(SOC_DEV_EXT *ext, PIRP irp) {
         return soc_ioctl_result(irp, STATUS_SUCCESS, 0);
     }
 
+    case IOCTL_BFP_ENUMERATE: {
+        if (out_len < sizeof(BFP_ENUMERATE_OUT))
+            return soc_ioctl_result(irp, STATUS_BUFFER_TOO_SMALL, 0);
+        if (__atomic_load_n(&ext->capture_in_flight, __ATOMIC_ACQUIRE) != 0 || ext->enroll_active)
+            return soc_ioctl_result(irp, STATUS_DEVICE_BUSY, 0);
+        BFP_ENUMERATE_OUT *out = (BFP_ENUMERATE_OUT *)buf;
+        memset(out, 0, sizeof(*out));
+        out->PayloadSize = (uint32_t)sizeof(*out);
+        out->WinBioHresult = WS_WINBIO_E_DEVICE_FAILURE;
+        int rc = soc_ta_enumerate(out);
+        if (rc == 0) {
+            ext->finger_count = out->Count;
+            out->WinBioHresult = WS_S_OK;
+        }
+        p_log_kv("WBDI: ENUMERATE count/hr=", out->Count, out->WinBioHresult);
+        return soc_ioctl_result(irp, STATUS_SUCCESS, sizeof(*out));
+    }
+
+    case IOCTL_BFP_REMOVE_FINGER: {
+        if (in_len < sizeof(BFP_REMOVE_FINGER_IN) || out_len < sizeof(BFP_REMOVE_FINGER_OUT))
+            return soc_ioctl_result(irp, STATUS_BUFFER_TOO_SMALL, 0);
+        if (__atomic_load_n(&ext->capture_in_flight, __ATOMIC_ACQUIRE) != 0 || ext->enroll_active)
+            return soc_ioctl_result(irp, STATUS_DEVICE_BUSY, 0);
+        BFP_REMOVE_FINGER_IN *in = (BFP_REMOVE_FINGER_IN *)buf;
+        if (in->PayloadSize != sizeof(BFP_REMOVE_FINGER_IN) || in->FingerId == 0U)
+            return soc_ioctl_result(irp, STATUS_INVALID_PARAMETER, 0);
+        uint32_t gid = in->GroupId;
+        uint32_t fid = in->FingerId;
+        BFP_REMOVE_FINGER_OUT *out = (BFP_REMOVE_FINGER_OUT *)buf;
+        memset(out, 0, sizeof(*out));
+        out->PayloadSize = (uint32_t)sizeof(*out);
+        out->WinBioHresult = WS_WINBIO_E_DEVICE_FAILURE;
+        uint8_t *pl = (uint8_t *)g.payload.va;
+        memset(pl, 0, 120U);
+        *(uint32_t *)(pl + 4) = 1000U;
+        *(uint32_t *)(pl + 8) = 6U;
+        *(uint32_t *)(pl + 0x1c) = gid;
+        *(uint32_t *)(pl + 0x20) = fid;
+        int rc = p_send_struct(120U);
+        uint32_t st = *(uint32_t *)(pl + 0x0c);
+        out->GfError = st;
+        p_log_kv("WBDI: REMOVE gid/fid=", gid, fid);
+        p_log_kv("WBDI: REMOVE rc=", rc, ((uint64_t)st << 32) | st);
+        if (rc == 0 && st == 0U) {
+            if (ext->finger_count != 0U) ext->finger_count--;
+            out->WinBioHresult = WS_S_OK;
+            p_state_flush_all("after_remove");
+        }
+        return soc_ioctl_result(irp, STATUS_SUCCESS, sizeof(*out));
+    }
+
     case IOCTL_BFP_UPDATE_ENROLL: {
         if (out_len < sizeof(BFP_ENROLL_STATUS))
             return soc_ioctl_result(irp, STATUS_BUFFER_TOO_SMALL, 0);
@@ -972,10 +1036,10 @@ static NTSTATUS soc_dispatch_ioctl_inner(SOC_DEV_EXT *ext, PIRP irp) {
         cm->FingerId = fid;
         cm->DatabaseBytes = (uint32_t)sizeof(SOC_ENROLL_MARKER);
         SOC_ENROLL_MARKER *mk = (SOC_ENROLL_MARKER *)(cm + 1);
-        mk->Magic = 0x53465031U; /* 'SFP1' */
+        mk->Magic = SOC_ENROLL_MAGIC;
         mk->Group = grp;
         mk->FingerId = fid;
-        mk->Version = 1;
+        mk->Version = SOC_ENROLL_VERSION;
         p_log_kv("WBDI: COMMIT fid/bytes=", fid, total);
         return soc_ioctl_result(irp, STATUS_SUCCESS, total);
     }

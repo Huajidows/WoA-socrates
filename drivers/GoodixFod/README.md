@@ -55,6 +55,19 @@ The two-step trigger (Android-style finger-down light, then one capture) is what
 makes the optical FOD reliable on Windows; a free-running capture loop sees mostly
 frames without light/finger.
 
+### TA template reconciliation
+
+Windows Settings deletes the WBF storage record but cannot address the Goodix TA
+directly. Before `IOCTL_BFP_BEGIN_ENROLL`, `GoodixFodEngine.dll` calls
+`IOCTL_BFP_ENUMERATE` (TA BIO `{1000,7}`) and compares the TA `(group, finger id)`
+list with the `TemplateBlob` markers of the configured WinBio database. TA templates
+missing from storage are removed with `IOCTL_BFP_REMOVE_FINGER` (TA BIO `{1000,6}`);
+valid templates are left in place and the driver flushes `goodix_state` after removal.
+The reconciliation aborts without deleting anything if the storage query/iteration or
+a template marker is not fully readable. This frees slots taken by templates deleted
+in Settings before the next enrollment, instead of failing a new enrollment with TA
+status 1007 (`GF_ERROR_FINGER_GROUP_FULL`).
+
 ## Build
 
 The release binaries are built on Linux with Clang/LLD 19.x and the Windows SDK/WDK
@@ -169,21 +182,25 @@ Install logs are produced by the callers (the stand-alone test wrapper writes
 5. UAC on an administrator account is a consent-only prompt and does not invoke
    Windows Hello; a standard-user credential prompt was not tested.
 
-An earlier build with the same driver/overlay logic was verified on a retail
-Redmi K60 Pro for two-finger enrollment, Windows Hello unlock, zero-swipe lock screen,
-sleep/resume and cold-boot unlock. **The GoodixFod-named package in this PR is a
-rename plus WoA-socrates installer integration; final on-device verification with the
-signed release is pending.**
+The older SocratesFpWbdi test build was verified on a retail Redmi K60 Pro for
+two-finger enrollment, Windows Hello unlock, zero-swipe lock screen, sleep/resume and
+cold-boot unlock. The first GoodixFod **0.4.0** test-signed package installed cleanly
+and authenticated the two existing templates, but a new enrollment was rejected by
+the TA with status `0x3EF` (1007, `GF_ERROR_FINGER_GROUP_FULL`): the TA held five
+templates while WinBio storage had only two records. **Version 0.4.1 adds the TA
+orphan-template reconciliation described above; on-device verification of this
+version is pending.** The release binaries still have to be signed with the repository
+certificate (`SocratesWoATest2026`); the test build used a separate test certificate.
 
 ## Known limitations
 
-* Deleting a fingerprint in Windows Settings removes the WBF storage record, but this
-  driver/engine does not yet delete the corresponding Goodix TA templates. Old
-  templates might keep occupying TA slots after repeated delete/re-enroll cycles.
-  Spacewar-style orphan-template cleanup (`ENUMERATE` + `REMOVE` vendor IOCTLs before
-  new enrollment) is a possible follow-up. For a clean reset: delete all fingerprints
-  in Settings, stop `WbioSrvc`, remove `C:\Windows\System32\drivers\goodix_state`, then re-enroll
-  (this PR does not add a reset switch to the installer).
+* Deleting a fingerprint in Windows Settings removes the WBF storage record; the TA
+  template itself is pruned before the next new enrollment (see "TA template
+  reconciliation"). Templates are therefore not freed immediately when Settings
+  deletes a record, but a full TA no longer blocks "Add a fingerprint". For a clean
+  reset: delete all fingerprints in Settings, stop `WbioSrvc`, remove
+  `C:\Windows\System32\drivers\goodix_state`, then re-enroll (this PR does not add a
+  reset switch to the installer).
 * Windows Settings on the tested build exposes only whole-fingerprint removal. Multiple
   templates are supported.
 * `Microsoft-Windows-Biometrics/Operational` event 1114 / 0x80098036 (optional
@@ -203,7 +220,7 @@ WBF adapter are derived from or informed by
 [SharkyWoA/FpcFingerprint](https://github.com/SharkyWoA/FpcFingerprint), which is
 published under AGPL-3.0-or-later (note: that repository's source headers carry an
 Apache-2.0 SPDX line, while its README and LICENSE state AGPL-3.0-or-later). The FOD
-overlay includes code adapted from
+overlay and the TA orphan-template reconciliation include code adapted from
 [frost-1256/spacewar-fingerprint](https://github.com/frost-1256/spacewar-fingerprint)
 (MIT); see `THIRD-PARTY-NOTICES.txt`. Original helper headers retain their SPDX
 identifiers. If the project wants a permissive-only license, the FpcFingerprint-derived
