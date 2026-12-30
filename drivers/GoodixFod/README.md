@@ -185,24 +185,54 @@ Install logs are produced by the callers (the stand-alone test wrapper writes
 The older SocratesFpWbdi test build was verified on a retail Redmi K60 Pro for
 two-finger enrollment, Windows Hello unlock, zero-swipe lock screen, sleep/resume and
 cold-boot unlock. The first GoodixFod **0.4.0** test-signed package installed cleanly
-and authenticated the two existing templates, but a new enrollment was rejected by
-the TA with status `0x3EF` (1007, `GF_ERROR_FINGER_GROUP_FULL`): the TA held five
-templates while WinBio storage had only two records. **Version 0.4.1 adds the TA
-orphan-template reconciliation described above; on-device verification of this
-version is pending.** The release binaries still have to be signed with the repository
-certificate (`SocratesWoATest2026`); the test build used a separate test certificate.
+and authenticated the existing templates, but a new enrollment was rejected by the TA
+with status `0x3EF` (1007, `GF_ERROR_FINGER_GROUP_FULL`): after fingerprints had been
+deleted in Settings, the TA still held five templates while WinBio storage had fewer
+records.
+
+The **0.4.1** test-signed package (a3) was then verified on the same device:
+
+* after the fingerprints had been deleted in Settings, the first new enrollment logged
+  `WBDI: ENUMERATE count/hr=5`, removed all five orphan TA templates (`REMOVE rc=0`,
+  `state flush after_remove`) and then enrolled successfully;
+* five fingerprints were enrolled in succession. A sixth attempt logged
+  `WBDI: ENUMERATE count/hr=5` with no `REMOVE`, then failed with TA 1007
+  (`enroll failed: TA finger group full (1007)`): all five slots were full of valid
+  templates;
+* deleting fingerprints in Settings and adding again worked: the next enrollment
+  pruned the now-orphaned TA templates and enrolled. The run completed 11 successful
+  TA removals, 8 enrollments (120 accepted samples) and a state flush after every
+  removal;
+* the in-place 0.4.0 -> 0.4.1 installer update completed: `pnputil` returned 259 for
+  the already-present package, the installer continued,
+  `UpdateDriverForPlugAndPlayDevices` succeeded with `reboot=False`, the device
+  restarted and `ROOT\GOODIX_FOD` reported `Status=OK`.
+
+The authentication/identify path is unchanged from the previously verified 0.4.0
+build. The release binaries still have to be signed with the repository certificate
+(`SocratesWoATest2026`); the test build used a separate test certificate.
 
 ## Known limitations
 
 * Deleting a fingerprint in Windows Settings removes the WBF storage record; the TA
   template itself is pruned before the next new enrollment (see "TA template
   reconciliation"). Templates are therefore not freed immediately when Settings
-  deletes a record, but a full TA no longer blocks "Add a fingerprint". For a clean
-  reset: delete all fingerprints in Settings, stop `WbioSrvc`, remove
+  deletes a record. A TA that was full of *orphaned* templates no longer blocks "Add a
+  fingerprint": the orphan cleanup frees those slots first. For a clean reset: delete
+  all fingerprints in Settings, stop `WbioSrvc`, remove
   `C:\Windows\System32\drivers\goodix_state`, then re-enroll (this PR does not add a
   reset switch to the installer).
-* Windows Settings on the tested build exposes only whole-fingerprint removal. Multiple
-  templates are supported.
+* The Goodix TA group used by this driver holds at most **5** fingerprint templates
+  (`SOC_MAX_FINGERS`). With five valid fingerprints enrolled, Windows Hello may still
+  try to add another, but `BEGIN_ENROLL` receives TA status 1007
+  (`GF_ERROR_FINGER_GROUP_FULL`); the driver logs `TA finger group full (1007)`. The
+  `WBDI: ENUMERATE`/`REMOVE` lines immediately before it show whether cleanup had
+  anything to prune: no `REMOVE` lines means all five slots are valid. Delete a
+  fingerprint in Settings and add again; the next enrollment prunes the deleted
+  template first. Supporting more than five fingerprints would need multiple TA groups
+  and is not implemented.
+* Windows Settings on the tested build exposes only whole-fingerprint removal. Up to
+  five templates are supported (see the TA limit above).
 * `Microsoft-Windows-Biometrics/Operational` event 1114 / 0x80098036 (optional
   `IOCTL_BIOMETRIC_GET_PRIVATE_SENSOR_TYPE` not implemented) is present; it is
   non-fatal in testing.
