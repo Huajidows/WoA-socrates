@@ -249,9 +249,15 @@ if ($engineSame) {
 # ---------------------------------------------------------------------------
 Section 'Adding the GoodixFod driver package'
 $addOut = (& pnputil.exe /add-driver $inf /install 2>&1 | Out-String)
+$addRc = $LASTEXITCODE
 if ($addOut.Trim()) { Write-Host (($addOut.Trim()) -replace "`r", '') }
-if ($LASTEXITCODE -ne 0) {
-    throw "pnputil /add-driver failed (exit $LASTEXITCODE). Check the catalog signature and test signing."
+if ($addRc -eq 259) {
+    # pnputil returns 259 (ERROR_NO_MORE_ITEMS) when no new package was added
+    # because this exact package is already in the driver store.  Continue so
+    # the device can still be updated/restarted below.
+    Write-Host '[fp] driver package already in the driver store (pnputil exit 259); continuing with the device update.' -ForegroundColor DarkGray
+} elseif ($addRc -ne 0) {
+    throw "pnputil /add-driver failed (exit $addRc). Check the catalog signature and test signing."
 }
 
 Section 'Creating ROOT\GOODIX_FOD device node'
