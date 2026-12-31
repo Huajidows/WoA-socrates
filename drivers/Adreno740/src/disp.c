@@ -2730,9 +2730,29 @@ ULONG DispSetSocratesFodHbm(ULONG Mode, ULONG TimeoutMs, ULONG *OutOkPackets)
 
     prevMode = InterlockedCompareExchange(&g_FodHbmMode, 0, 0);
     {
-        LONG t = InterlockedCompareExchange(&g_TargetDbv, 0, 0);
-        if (t > 0 && t <= 0x0FFF) {
-            restoreDbv = (USHORT)t;
+        LONG isBlank = InterlockedCompareExchange(&g_DisplayBlank, 0, 0);
+        LONG curTarget = InterlockedCompareExchange(&g_TargetDbv, 0, 0);
+        /* Mode==0 while already OFF is a capability probe or redundant OFF:
+         * NEVER touch DSI0, NEVER send DCS 0x51, and NEVER clobber g_AppliedDbv! */
+        if (Mode == SOCRATES_FOD_HBM_OFF && prevMode == 0) {
+            g_FodHbmDeadline100ns = 0;
+            if (g_BacklightLockInit) {
+                KeReleaseMutex(&g_BacklightLock, FALSE);
+            }
+            if (OutOkPackets != NULL) {
+                *OutOkPackets = 0u;
+            }
+            return 0u;
+        }
+        /* Refuse to turn LHBM/HBM ON while Target 0 is blanked/powered off. */
+        if (Mode != SOCRATES_FOD_HBM_OFF && isBlank != 0) {
+            if (g_BacklightLockInit) {
+                KeReleaseMutex(&g_BacklightLock, FALSE);
+            }
+            return (ULONG)prevMode;
+        }
+        if (curTarget > 0 && curTarget <= 0x0FFF) {
+            restoreDbv = (USHORT)curTarget;
         } else {
             LONG pct = InterlockedCompareExchange(&g_BrightnessPct, 0, 0);
             if (pct < 0) pct = 0;
@@ -2820,18 +2840,23 @@ ULONG DispSetSocratesFodHbm(ULONG Mode, ULONG TimeoutMs, ULONG *OutOkPackets)
                     g_FodHbmDeadline100ns = (LONGLONG)KeQueryInterruptTime() + (LONGLONG)TimeoutMs * 10000LL;
                 }
             } else {
-                /* Mode == SOCRATES_FOD_HBM_OFF: restore DBV then cleanly disable LHBM (factory order) */
+                /* Mode == SOCRATES_FOD_HBM_OFF: restore DBV (only when unblanked & target>0) then disable LHBM */
                 UCHAR pPage2[6] = { 0xF0u, 0x55u, 0xAAu, 0x52u, 0x08u, 0x02u };
                 UCHAR pCcClr[2] = { 0xCCu, 0x00u };
                 UCHAR pDbv[3]   = { 0x51u, (UCHAR)((restoreDbv >> 8) & 0x0Fu), (UCHAR)(restoreDbv & 0xFFu) };
-                totalCnt += 3u;
+                BOOLEAN canRestoreDbv = (InterlockedCompareExchange(&g_DisplayBlank, 0, 0) == 0 &&
+                                         InterlockedCompareExchange(&g_TargetDbv, 0, 0) > 0);
+                totalCnt += 2u;
                 if (SocratesDsiTxPacket(g_Dsi0Va, g_DsiDmaVa, g_DsiDmaPa, 0x39u, pPage2, 6u)) okCnt++;
                 if (SocratesDsiTxPacket(g_Dsi0Va, g_DsiDmaVa, g_DsiDmaPa, 0x15u, pCcClr, 2u)) okCnt++;
-                if (SocratesDsiTxPacket(g_Dsi0Va, g_DsiDmaVa, g_DsiDmaPa, 0x39u, pDbv, 3u)) {
-                    okCnt++;
-                    InterlockedExchange(&g_AppliedDbv, (LONG)restoreDbv);
+                if (canRestoreDbv) {
+                    totalCnt += 1u;
+                    if (SocratesDsiTxPacket(g_Dsi0Va, g_DsiDmaVa, g_DsiDmaPa, 0x39u, pDbv, 3u)) {
+                        okCnt++;
+                        InterlockedExchange(&g_AppliedDbv, (LONG)restoreDbv);
+                    }
                 }
-                if (prevMode == (LONG)SOCRATES_FOD_HBM_LHBM_1000 || prevMode == 0) {
+                if (prevMode == (LONG)SOCRATES_FOD_HBM_LHBM_1000) {
                     ULONG nOff = (ULONG)(sizeof(g_SocratesLhbmOff) / sizeof(g_SocratesLhbmOff[0]));
                     totalCnt += nOff;
                     for (ULONG i = 0u; i < nOff; i++) {
@@ -2901,8 +2926,47 @@ static VOID DispBrightThread(PVOID Ctx)
             if (!g_DispStarted || target < 0 || target == applied) {
                 break;
             }
-            if (!DispHwSetDbv((USHORT)target)) {
+            if (target == 0 &&
+                InterlockedCompareExchange(&g_DisplayBlank, 0, 0) == 0 &&
+                InterlockedCompareExchange(&g_Tgt0SrcId, 0, 0) >= 0) {
+                /* On socrates g_PctToDbv[0] == 100, so DBV==0 is exclusively for blanking.
+                 * Heal any stale targetDbv=0 on a live visible panel rather than blacking out! */
+                LogPrint("disp: socrates healing stale targetDbv=0 on active panel\n");
+                DispRestoreDbv(TRUE);
                 break;
+            }
+            /* Smooth perceptual OLED brightness ramp for active adjustments;
+             * keep screen-off (target==0) and wake-from-off (applied<=0) instant. */
+            USHORT nextDbv = (USHORT)target;
+            BOOLEAN ramping = FALSE;
+            if (target > 0 && applied > 0 &&
+                InterlockedCompareExchange(&g_DisplayBlank, 0, 0) == 0 &&
+                InterlockedCompareExchange(&g_FodHbmMode, 0, 0) == 0) {
+                LONG diff = target - applied;
+                LONG absDiff = (diff < 0) ? -diff : diff;
+                if (absDiff > 24) {
+                    LONG minStep = applied / 20;
+                    if (minStep < 10) minStep = 10;
+                    LONG step = absDiff / 5;
+                    if (step < minStep) step = minStep;
+                    if (step >= absDiff) {
+                        nextDbv = (USHORT)target;
+                    } else {
+                        nextDbv = (USHORT)(applied + ((diff > 0) ? step : -step));
+                        ramping = TRUE;
+                    }
+                }
+            }
+            if (!DispHwSetDbv(nextDbv)) {
+                break;
+            }
+            if (ramping) {
+                LARGE_INTEGER rampStep;
+                rampStep.QuadPart = -140000LL; /* 14 ms (~71 Hz smooth OLED ramp) */
+                st = KeWaitForMultipleObjects(2, objs, WaitAny, Executive, KernelMode, FALSE, &rampStep, NULL);
+                if (st == STATUS_WAIT_1) {
+                    PsTerminateSystemThread(STATUS_SUCCESS);
+                }
             }
         }
     }
@@ -8301,9 +8365,11 @@ NTSTATUS DispSetVisibility(const DXGKARG_SETVIDPNSOURCEVISIBILITY *A)
             if (InterlockedCompareExchange(&g_FreezeInFb, 0, 0) == 0) {
                 DispKickScanout();
             }
-            if (InterlockedCompareExchange(&g_AppliedDbv, 0, 0) <= 0 &&
+            if ((wasBlank != 0 ||
+                 InterlockedCompareExchange(&g_AppliedDbv, 0, 0) <= 0 ||
+                 InterlockedCompareExchange(&g_TargetDbv, 0, 0) <= 0) &&
                 InterlockedCompareExchange(&g_Tgt0SrcId, 0, 0) >= 0) {
-                DispRestoreDbv((BOOLEAN)(wasBlank != 0));
+                DispRestoreDbv(TRUE);
             }
             /* Re-publish panelOn=1 so NovatekTouch leaves Suppressed mode after transient vis=0->CommitVidPn->vis=1 switches. */
             DispPublishPanelState(FALSE);
@@ -9114,9 +9180,10 @@ NTSTATUS DispCommitVidPn(PDXGKRNL_INTERFACE Dxgk, const DXGKARG_COMMITVIDPN *A)
         LONG appliedDbv = InterlockedCompareExchange(&g_AppliedDbv, 0, 0);
         /* Restart resets appliedDbv to -1 even if target 0 kept its source. */
         if (appliedDbv < 0) DispInvalidateQseed();
-        if (prevTgt0Src < 0 || appliedDbv <= 0) {
+        if (prevTgt0Src < 0 || appliedDbv <= 0 ||
+            InterlockedCompareExchange(&g_TargetDbv, 0, 0) <= 0) {
             g_ShadowDirty = TRUE;
-            DispRestoreDbv((BOOLEAN)(wasBlank != 0 || prevTgt0Src < 0));
+            DispRestoreDbv(TRUE);
             DispKickScanout();
         }
     }
@@ -9226,6 +9293,25 @@ static NTSTATUS AddSourceModes(const DXGK_VIDPN_INTERFACE *VidPnIf, D3DKMDT_HVID
         { 1024u,  768u },
         {  800u,  600u },
     };
+    /* Native-portrait scaled modes for Redmi K60 Pro (socrates 1440x3200 20:9).
+     * Under WDDM 1.2+ SmoothRotation, Windows automatically exposes the rotated
+     * landscape equivalents (2560x1440, 2400x1080, 1920x1080, 1600x720, 1280x720, ...)
+     * for both Display Settings and DirectX/Vulkan exclusive fullscreen games,
+     * scaled zero-copy in hardware by DPU 9.0 QSEED4 (VIG0+VIG1). */
+    static const struct { UINT w; UINT h; } kScaledPortrait[] = {
+        { 1440u, 2560u }, /* 16:9  2K QHD   (Landscape: 2560x1440) */
+        { 1152u, 2560u }, /* 20:9  QHD-     (Landscape: 2560x1152) */
+        { 1080u, 2400u }, /* 20:9  FHD+     (Landscape: 2400x1080) */
+        { 1200u, 1920u }, /* 16:10 WUXGA    (Landscape: 1920x1200) */
+        { 1080u, 1920u }, /* 16:9  1080p    (Landscape: 1920x1080) */
+        {  900u, 2000u }, /* 20:9  900p+    (Landscape: 2000x900)  */
+        {  900u, 1600u }, /* 16:9  900p     (Landscape: 1600x900)  */
+        {  720u, 1600u }, /* 20:9  HD+      (Landscape: 1600x720)  */
+        { 1080u, 1440u }, /* 4:3   1080p    (Landscape: 1440x1080) */
+        {  720u, 1280u }, /* 16:9  720p     (Landscape: 1280x720)  */
+        {  768u, 1024u }, /* 4:3   XGA      (Landscape: 1024x768)  */
+        {  600u,  800u }, /* 4:3   SVGA     (Landscape: 800x600)   */
+    };
     UINT modeW[32], modeH[32], modeStride[32];
     ULONG modeCount = 0u;
     UINT panelW = g_PostInfo.Width ? g_PostInfo.Width : SHENG_FB_WIDTH;
@@ -9274,11 +9360,21 @@ static NTSTATUS AddSourceModes(const DXGK_VIDPN_INTERFACE *VidPnIf, D3DKMDT_HVID
             ULONG orientMask = a740_rot_source_mode_mask((uint32_t)PathRot);
             if ((orientMask & A740_SRC_MODE_LANDSCAPE) != 0u) {
                 APPEND_SRC_MODE(panelW, panelH, panelStride);
-                for (ULONG si = 0u; si < (ULONG)(sizeof(kScaledInternal) / sizeof(kScaledInternal[0])); si++) {
-                    UINT sw = kScaledInternal[si].w;
-                    UINT sh = kScaledInternal[si].h;
-                    if (sw < panelW && sh <= panelH) {
-                        APPEND_SRC_MODE(sw, sh, sw * 4u);
+                if (panelH > panelW) {
+                    for (ULONG si = 0u; si < (ULONG)(sizeof(kScaledPortrait) / sizeof(kScaledPortrait[0])); si++) {
+                        UINT sw = kScaledPortrait[si].w;
+                        UINT sh = kScaledPortrait[si].h;
+                        if (sw <= panelW && sh <= panelH && (sw < panelW || sh < panelH)) {
+                            APPEND_SRC_MODE(sw, sh, sw * 4u);
+                        }
+                    }
+                } else {
+                    for (ULONG si = 0u; si < (ULONG)(sizeof(kScaledInternal) / sizeof(kScaledInternal[0])); si++) {
+                        UINT sw = kScaledInternal[si].w;
+                        UINT sh = kScaledInternal[si].h;
+                        if (sw < panelW && sh <= panelH) {
+                            APPEND_SRC_MODE(sw, sh, sw * 4u);
+                        }
                     }
                 }
             }

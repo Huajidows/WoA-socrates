@@ -4,8 +4,9 @@
 #include <stdint.h>
 
 /*
- * Pure-C keymap ABI, validator, HID Mouse & Power+Volume chord state machine
- * for ShengKeys.sys v2.4.0.0 (100% backward-compatible with v2.3.1.0).
+ * Pure-C keymap ABI, validator, HID Mouse, Portable Device Control (SlideToShutDown)
+ * & bidirectional Power+Volume chord state machine for ShengKeys.sys v2.4.2.0
+ * (100% backward-compatible with v2.3.1.0 / v2.4.0.0 / v2.4.1.0).
  * Zero polling when idle; safe atomic hot-reload with guaranteed force-release (no stuck keys).
  */
 
@@ -76,6 +77,7 @@
 #define SK_RID_VENDOR                   4U /* 3 bytes: [4, actionLo, actionHi] */
 #define SK_RID_CONSUMER_EXT             5U /* 3 bytes: [5, usageLo, usageHi] */
 #define SK_RID_MOUSE                    6U /* 4 bytes: [6, buttons, dx, dy] */
+#define SK_RID_PORTABLE_PWR             7U /* 2 bytes: [7, pwrBit] -> inbox buttonconverter.sys (4s SlideToShutDown) */
 #define SK_MAX_REPORT_BYTES             9U
 
 typedef struct _SHENGKEYS_KEY_ACTION {
@@ -249,6 +251,7 @@ typedef struct _SHENGKEYS_RUNTIME {
     SK_ACTIVE_OUT held[SK_HELD_SLOTS];
     uint8_t       pwr_down;
     uint8_t       pwr_phase;
+    uint8_t       last_vol_btn;
     uint64_t      pwr_deadline_ms;
     uint8_t       last_vol_bits;
     uint8_t       last_kbd_mods;
@@ -385,7 +388,7 @@ static inline void sk_release_btn(SHENGKEYS_RUNTIME *rt, uint32_t btn, SK_EMIT_F
 }
 
 static inline void sk_emit_power_report(uint8_t down, SK_EMIT_FN emit, void *ctx) {
-    uint8_t pkt[2] = { SK_RID_SYSTEM_CTRL, down ? 1U : 0U };
+    uint8_t pkt[2] = { SK_RID_PORTABLE_PWR, down ? 1U : 0U };
     if (emit) emit(ctx, pkt, sizeof(pkt));
 }
 
@@ -400,6 +403,32 @@ static inline void sk_rt_on_power_edge(SHENGKEYS_RUNTIME *rt, int pressed, uint6
             rt->pwr_phase = SK_PWR_PASSTHROUGH;
             rt->pwr_deadline_ms = 0ULL;
             sk_emit_power_report(1U, emit, ctx);
+        } else if (rt->phys_down[SK_BTN_VOL_UP] || rt->phys_down[SK_BTN_VOL_DOWN]) {
+            /*
+             * Bidirectional chord: Volume was pressed FIRST and is still held when Power goes down.
+             * Cancel/release held volume action(s), swallow Power (never emit [2,1] screen-off!),
+             * and immediately fire the matching Power+Volume combo pulse.
+             */
+            uint32_t btn;
+            if (rt->phys_down[SK_BTN_VOL_UP] && rt->phys_down[SK_BTN_VOL_DOWN]) {
+                btn = (rt->last_vol_btn < SK_BTN_COUNT) ? (uint32_t)rt->last_vol_btn : SK_BTN_VOL_DOWN;
+            } else {
+                btn = rt->phys_down[SK_BTN_VOL_UP] ? SK_BTN_VOL_UP : SK_BTN_VOL_DOWN;
+            }
+            for (uint32_t b = 0; b < SK_BTN_COUNT; b++) {
+                if (rt->phys_down[b]) {
+                    rt->phase[b] = SK_PHASE_IDLE;
+                    rt->deadline_ms[b] = 0ULL;
+                    rt->vol_swallowed[b] = 1U;
+                    sk_release_btn(rt, b, emit, ctx);
+                }
+            }
+            rt->pwr_phase = SK_PWR_CHORD_CONSUMED;
+            rt->pwr_deadline_ms = 0ULL;
+            const SHENGKEYS_KEY_ACTION *act = (btn == SK_BTN_VOL_UP)
+                ? &rt->pwr_cfg.PowerVolUp
+                : &rt->pwr_cfg.PowerVolDown;
+            sk_fire_pulse(rt, SK_SLOT_COMBO, act, (uint8_t)(1U << btn), emit, ctx);
         } else {
             rt->pwr_phase = SK_PWR_WAIT_CHORD;
             rt->pwr_deadline_ms = now_ms + (uint64_t)rt->pwr_cfg.ChordWindowMs;
@@ -426,6 +455,7 @@ static inline void sk_rt_on_edge(SHENGKEYS_RUNTIME *rt, uint32_t btn, int presse
     rt->phys_down[btn] = (uint8_t)p;
 
     if (p) {
+        rt->last_vol_btn = (uint8_t)btn;
         /* Intercept Power + Volume chord before touching normal volume mapping */
         if (rt->pwr_cfg.EnablePowerCombos && rt->pwr_down) {
             if (rt->pwr_phase == SK_PWR_WAIT_CHORD) {
@@ -489,6 +519,7 @@ static inline void sk_rt_release_all(SHENGKEYS_RUNTIME *rt, SK_EMIT_FN emit, voi
     }
     rt->pwr_down = 0U;
     rt->pwr_phase = SK_PWR_IDLE;
+    rt->last_vol_btn = 0U;
     rt->pwr_deadline_ms = 0ULL;
     for (uint32_t b = 0; b < SK_BTN_COUNT; b++) {
         rt->phase[b] = SK_PHASE_IDLE;

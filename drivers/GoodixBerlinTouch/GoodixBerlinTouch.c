@@ -398,6 +398,9 @@ typedef struct _GDX_DEV_EXT {
     volatile ULONG applied_generation;
     uint64_t       last_wake_ms;
     uint64_t       gesture_enter_ms;
+    uint64_t       fod_first_ms;
+    uint32_t       fod_frames;
+    uint8_t        fod_woke;
 } GDX_DEV_EXT;
 
 static KSPIN_LOCK        g_GdxGlobalLock;
@@ -1301,6 +1304,7 @@ static void gdx_enter_gesture_mode(GDX_DEV_EXT *ext) {
     __atomic_store_n(&ext->last_gesture_cmd_ok, ok ? 1 : 0, __ATOMIC_RELEASE);
     if (ok) {
         ext->gesture_enter_ms = gdx_now_ms();
+        ext->fod_first_ms = 0ULL; ext->fod_frames = 0U; ext->fod_woke = 0U;
         __atomic_store_n(&ext->gesture_active, 1, __ATOMIC_RELEASE);
         if (ext->tlmm_va && ext->irq_obj) {
             (void)sm8550_tlmm_mask_stray_irqs(ext->tlmm_va, NULL, NULL);
@@ -1313,6 +1317,7 @@ static void gdx_enter_gesture_mode(GDX_DEV_EXT *ext) {
 
 static void gdx_exit_gesture_mode(GDX_DEV_EXT *ext) {
     if (!__atomic_exchange_n(&ext->gesture_active, 0, __ATOMIC_ACQ_REL)) return;
+    ext->fod_first_ms = 0ULL; ext->fod_frames = 0U; ext->fod_woke = 0U;
     /* Xiaomi GT9916 brl_resume(): HW reset + 110 ms + coord mode */
     gdx_hw_reset(ext);
     ws_sleep_ms(110U);
@@ -1344,51 +1349,47 @@ static void gdx_process_gesture_event(GDX_DEV_EXT *ext) {
         uint16_t fody = (uint16_t)((uint16_t)ev[10] | ((uint16_t)ev[11] << 8));
         uint8_t  area = ev[12];
         __atomic_store_n(&ext->last_gesture_code, (ULONG)gtype, __ATOMIC_RELEASE);
-        {
-            char line[160]; size_t pos = 0;
-            ws_append_str(line, sizeof(line), &pos, "Gesture IRQ status=0x");
-            ws_append_u64(line, sizeof(line), &pos, status, 1);
-            ws_append_str(line, sizeof(line), &pos, " type=0x");
-            ws_append_u64(line, sizeof(line), &pos, gtype, 1);
-            if (gtype == GDX_GESTURE_FOD_DOWN || gtype == GDX_GESTURE_FOD_UP) {
-                ws_append_str(line, sizeof(line), &pos, " x=");
-                ws_append_u64(line, sizeof(line), &pos, fodx, 0);
-                ws_append_str(line, sizeof(line), &pos, " y=");
-                ws_append_u64(line, sizeof(line), &pos, fody, 0);
-                ws_append_str(line, sizeof(line), &pos, " area=");
-                ws_append_u64(line, sizeof(line), &pos, area, 0);
-            }
-            ws_append_str(line, sizeof(line), &pos, "\r\n");
-            ws_log_write(GDX_LOG_PATH, line);
-        }
         BOOLEAN dt  = (__atomic_load_n(&ext->double_tap_wake, __ATOMIC_ACQUIRE) != 0);
         BOOLEAN fod = (__atomic_load_n(&ext->fod_zone_wake, __ATOMIC_ACQUIRE) != 0);
-        if (gtype == GDX_GESTURE_DOUBLE_TAP && dt) {
-            gdx_emit_system_wake(ext, gtype);
+        if (gtype == GDX_GESTURE_DOUBLE_TAP) {
+            ext->fod_first_ms = 0ULL; ext->fod_frames = 0U; ext->fod_woke = 0U;
+            ws_log_write(GDX_LOG_PATH, "Gesture IRQ type=0xCC (double-tap)\r\n");
+            if (dt) gdx_emit_system_wake(ext, gtype);
+        } else if (gtype == GDX_GESTURE_FOD_UP) {
+            ext->fod_first_ms = 0ULL; ext->fod_frames = 0U; ext->fod_woke = 0U;
         } else if (gtype == GDX_GESTURE_FOD_DOWN && fod) {
             uint64_t now = gdx_now_ms();
             BOOLEAN settled = (ext->gesture_enter_ms == 0ULL || now < ext->gesture_enter_ms || (now - ext->gesture_enter_ms) >= 800ULL);
-            BOOLEAN valid_fod = ((status & 0x08U) != 0U && fodx != 0U && fody != 0U && area >= 16U);
-            if (settled && valid_fod) {
-                /* Confirm finger stays down for 80ms without an immediate 0x55 noise bounce */
-                ws_sleep_ms(80U);
-                uint8_t ev2[20];
-                for (int i = 0; i < 20; ++i) ev2[i] = 0U;
-                BOOLEAN bounced = FALSE;
-                if (gdx_spi_read(ext, ext->touch_data_addr, ev2, 18U) == 0 && ev2[0] != 0U) {
-                    uint8_t z2 = 0U;
-                    (void)gdx_spi_write(ext, ext->touch_data_addr, &z2, 1U);
-                    if ((ev2[0] & GDX_GESTURE_EVENT) && ev2[4] == GDX_GESTURE_FOD_UP) {
-                        bounced = TRUE;
-                    }
-                }
-                if (!bounced) {
-                    gdx_emit_system_wake(ext, gtype);
-                } else {
-                    ws_log_write(GDX_LOG_PATH, "Ignored transient FOD 0x46->0x55 bounce\r\n");
-                }
+            /* Real socrates GT9916R FOD area is 6..9 (center ~7200,28820 in 14400x32000 space). */
+            BOOLEAN valid_fod = ((status & 0x08U) != 0U &&
+                                 fodx >= 4000U && fodx <= 10400U &&
+                                 fody >= 24500U && fody <= 31800U &&
+                                 area >= 4U);
+            if (!settled || !valid_fod) {
+                ext->fod_first_ms = 0ULL; ext->fod_frames = 0U; ext->fod_woke = 0U;
             } else {
-                ws_log_write(GDX_LOG_PATH, "Ignored noisy FOD 0x46 (unsettled or low area)\r\n");
+                if (ext->fod_frames == 0U || (now >= ext->fod_first_ms && (now - ext->fod_first_ms) > 500ULL && !ext->fod_woke)) {
+                    ext->fod_first_ms = now;
+                    ext->fod_frames = 1U;
+                    ext->fod_woke = 0U;
+                    char line[160]; size_t pos = 0;
+                    ws_append_str(line, sizeof(line), &pos, "Gesture FOD down x=");
+                    ws_append_u64(line, sizeof(line), &pos, fodx, 0);
+                    ws_append_str(line, sizeof(line), &pos, " y=");
+                    ws_append_u64(line, sizeof(line), &pos, fody, 0);
+                    ws_append_str(line, sizeof(line), &pos, " area=");
+                    ws_append_u64(line, sizeof(line), &pos, area, 0);
+                    ws_append_str(line, sizeof(line), &pos, "\r\n");
+                    ws_log_write(GDX_LOG_PATH, line);
+                } else {
+                    ext->fod_frames++;
+                }
+                /* Sustained >= 3 frames & >= 60ms without 0x55 lift -> real FOD press, wake immediately! */
+                if (!ext->fod_woke && ext->fod_frames >= 3U &&
+                    now >= ext->fod_first_ms && (now - ext->fod_first_ms) >= 60ULL) {
+                    ext->fod_woke = 1U;
+                    gdx_emit_system_wake(ext, gtype);
+                }
             }
         }
     }

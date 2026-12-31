@@ -264,11 +264,11 @@ Set-ExecutionPolicy Bypass -Scope Process -Force
 脚本会自动完成：
 1. 将包旁 `socrates_fw_extracted\` 内的全部 7 组固件（含指纹 TA `gfsocrates.elf` 与 `goodix_persist\`）部署到 `C:\Windows\System32\drivers\`；
 2. 开启 `testsigning` 并导入测试签名公钥证书至 `Root` 与 `TrustedPublisher`；
-3. 按顺序安装 GPU（`Adreno740 v2.19.26.5` 含 1000-nit FOD LHBM + 两个 `freedreno_icd.*.json`）、触摸、ADSP、音频、电源电池、传感器、性能调度（`SM8550Perf v2.3.5.0`）、USB、蓝牙、按键及视频编解码（`QcomIris v2.7.0.0`），并自动 `regsvr32 /s` 注册 64/32 位 `WinQcomIrisMft` COM 组件；
+3. 按顺序安装 GPU（`Adreno740 v2.19.26.8` 含 1000-nit FOD LHBM、平滑亮度渐变、QSEED4 缩放分辨率 + 两个 `freedreno_icd.*.json`）、触摸（`GoodixBerlinTouch v1.1.0.3`）、ADSP、音频（`QcomAudio v2.5.4.0`）、电源电池（`QcomPower v2.1.10.0`）、传感器、性能调度（`SM8550Perf v2.3.5.0`）、USB、蓝牙、按键（`ShengKeys v2.4.2.0`）及视频编解码（`QcomIris v2.7.0.0`），并自动 `regsvr32 /s` 注册 64/32 位 `WinQcomIrisMft` COM 组件；
 4. 部署 `SocratesModem.sys`（`AUTO_START`）与 `SocratesNet`（5G MBBCx）；
 5. 部署原生四摄到 `C:\K60CamHal\` 并持久化注册 4 颗虚拟相机；
 6. 自动调用 `tools\enable-socrates-sensors.ps1` 创建 `ROOT\QcomSensors` 设备节点，激活 ALS 环境光与 3D 加速度计自动旋转；
-7. 自动调用 `tools\Install-GoodixFod.ps1` 安装 `GoodixFod v0.4.2.2` Windows Hello 屏下光学指纹栈（WBDI + WBF 引擎 + 1000-nit LHBM 覆盖层服务）；
+7. 自动调用 `tools\Install-GoodixFod.ps1` 安装 `GoodixFod v0.4.2.3` Windows Hello 屏下光学指纹栈（WBDI + WBF 引擎 + 1000-nit LHBM 覆盖层服务）；
 8. 末尾执行 **20 项固件与 Vulkan ICD 完整性检查**，如有遗漏直接列出路径。
 
 完成后**重启手机**，再次 `fastboot boot` 冷启进入 Windows 11 即可启用全部硬件。

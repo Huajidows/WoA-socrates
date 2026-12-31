@@ -6,12 +6,13 @@
     1. Copies extracted firmware (socrates_fw_extracted\ or optional firmware\) into System32\drivers\.
     2. Verifies Administrator privileges and enables Test Signing if needed.
     3. Imports public test certificates (certs\*.cer) into Root and TrustedPublisher.
-    4. Installs all PnP drivers under .\drivers\ via pnputil (including Adreno740 v2.19.26.5 + ICD JSONs,
+    4. Installs all PnP drivers under .\drivers\ via pnputil (including Adreno740 v2.19.26.8 + ICD JSONs,
+       GoodixBerlinTouch v1.1.0.3, ShengKeys v2.4.2.0, QcomAudio v2.5.4.0, QcomPower v2.1.10.0,
        SM8550Perf v2.3.5.0, QcomIris v2.7.0.0 + COM MFT registration).
     5. Installs and registers SocratesModem.sys (AUTO_START) and SocratesNet (MBBCx 5G).
     6. Installs and registers K60CamHal.sys (AUTO_START) + 4 Windows 11 Native Virtual Cameras.
     7. Creates ROOT\QcomSensors via tools\enable-socrates-sensors.ps1 (ALS + auto-rotation).
-    8. Installs the GoodixFod v0.4.2.2 Windows Hello fingerprint stack (WBDI driver + WBF engine adapter
+    8. Installs the GoodixFod v0.4.2.3 Windows Hello fingerprint stack (WBDI driver + WBF engine adapter
        + 1000-nit hardware LHBM FOD overlay service) via tools\Install-GoodixFod.ps1.
     9. Verifies all 20 required firmware and Vulkan ICD files are in place.
 #>

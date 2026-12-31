@@ -1,13 +1,13 @@
 # WoA-socrates — Windows 11 ARM64 for Redmi K60 Pro (SM8550 / Snapdragon 8 Gen 2)
 
-> **Redmi K60 Pro (`socrates`)** Windows 11 ARM64 整机移植仓库：包含 UEFI/ACPI、GPU（`Adreno740 v2.19.26.5` 含 1000-nit 硬件局部 HBM 与原生 UMD 修复）、**Goodix 屏下光学指纹 Windows Hello（`GoodixFod v0.4.2.3`，1000-nit 硬件 LHBM + Modern Standby 自动恢复 + 锁屏静置零误报）**、硬件视频编解码（`QcomIris v2.7.0.0` GPU 零拷贝编码）、**低功耗双击亮屏触控（`GoodixBerlinTouch v1.1.0.2`）**、音频/ADSP/真硬件电量计实时同步（`QcomAudio v2.5.4.0` + `QcomPower v2.1.10.0`，FreePPS + 全电量旁路供电）、传感器（ALS + 自动旋转）、性能调度（`SM8550Perf v2.3.5.0`）、实体键 HID 鼠标/组合键、**原生四摄 30 FPS + 12.6MP 拍照 + PM8550 闪光灯**，以及基于 **MBBCx 1.0 + NetAdapterCx 2.4 + MBIMEx 2.0 + IPA v5.5** 的原生 5G NR SA 双卡热插拔蜂窝驱动。
+> **Redmi K60 Pro (`socrates`)** Windows 11 ARM64 整机移植仓库：包含 UEFI/ACPI、GPU（`Adreno740 v2.19.26.8` 含 1000-nit 硬件局部 HBM、平滑亮度渐变、全套 20:9/16:9 QSEED4 硬件缩放分辨率与原生 UMD 修复）、**Goodix 屏下光学指纹 Windows Hello（`GoodixFod v0.4.2.3`，1000-nit 硬件 LHBM + Modern Standby 自动恢复 + 锁屏静置零误报）**、硬件视频编解码（`QcomIris v2.7.0.0` GPU 零拷贝编码）、**低功耗双击亮屏与指纹区唤醒触控（`GoodixBerlinTouch v1.1.0.3`）**、音频/ADSP/真硬件电量计实时同步（`QcomAudio v2.5.4.0` + `QcomPower v2.1.10.0`，FreePPS + 全电量旁路供电）、传感器（ALS + 自动旋转）、性能调度（`SM8550Perf v2.3.5.0`）、实体键 HID 鼠标/组合键与长按滑动关机（`ShengKeys v2.4.2.0`）、**原生四摄 30 FPS + 12.6MP 拍照 + PM8550 闪光灯**，以及基于 **MBBCx 1.0 + NetAdapterCx 2.4 + MBIMEx 2.0 + IPA v5.5** 的原生 5G NR SA 双卡热插拔蜂窝驱动。
 
 [![Platform](https://img.shields.io/badge/SoC-Snapdragon%208%20Gen%202%20(SM8550)-red)]()
 [![OS](https://img.shields.io/badge/OS-Windows%2011%20ARM64%2024H2%2F25H2%2F26H2-blue)]()
 [![Modem](https://img.shields.io/badge/Cellular-5G%20NR%20SA%20%2F%20MBBCx%20%2F%20Dual--SIM-brightgreen)]()
 [![Camera](https://img.shields.io/badge/Camera-4%2F4%20Native%2030FPS%20%2B%2012.6MP%20%2B%20Flash-brightgreen)]()
 [![Fingerprint](https://img.shields.io/badge/Windows%20Hello-Goodix%20FOD%201000--nit%20LHBM-brightgreen)]()
-[![GPU](https://img.shields.io/badge/Adreno%20740-v2.19.26.5%20%2B%20Iris%20v2.7.0.0-blueviolet)]()
+[![GPU](https://img.shields.io/badge/Adreno%20740-v2.19.26.8%20%2B%20Iris%20v2.7.0.0-blueviolet)]()
 
 > **🚀 推荐安装方式：AI Agent 自动化安装**
 > - 🤖 **一键复制 Agent 自动化安装提示词**：[`docs/AGENT_AUTO_INSTALL_PROMPT.md`](docs/AGENT_AUTO_INSTALL_PROMPT.md)（复制给 Antigravity / Claude Code / Codex 等代理，自动完成微软官方 ARM64 ISO 拉取、字节安全备份、全量固件提取、4Kn VHDX 离线预装驱动 + BCD GUID 修补 + ADB 流式直写与全硬件验收）
@@ -22,19 +22,19 @@
 | 子系统 | 驱动 / 组件 | 状态 | 实机验证备注 |
 | :--- | :--- | :---: | :--- |
 | **UEFI / ACPI** | `UEFI-socrates-v0.7-safe8g-windows.img`（通用默认）<br>`UEFI-socrates-v0.7-12g-experimental-windows.img`（实验性 12G） | ✅ 可用 | 本套 v0.7 UEFI 在 `socrates` 上使用 FD 内静态内存表：`safe8g` 兼容所有 8G/12G/16G 机型与各版本底包；鉴于官方系统已停更，另提供**实验性 12G 镜像**（**仅限 12G/16G 机型且要求已更新至官方最新停更底包**，实测 Windows 识别 12.0 GB / 约 10.51 GiB 可用；8 GB 机型严禁使用）。同步提供双启动 FD 与 `tools/patch-uefi-memmap.py` |
-| **GPU / 显示** | `Adreno740 v2.19.26.5` (D3D11/D3D12/GL/Vulkan/OpenCL) | ✅ 可用 | 1440×3200 120Hz OLED、MPO3 直接翻转、UBWC 4.0、FurMark 实测 **80 → 103 FPS (+28.8%)**；新增 `TOPAZGPU_NR_SOCRATES_FOD_HBM (0x10F0)` **原厂 1000-nit 硬件局部 HBM (LHBM)**，内置小米 `M11_PANEL_PA` 动态 `0xDF` / `0x87` AA 区亮度校准表与 4 秒硬件看门狗（点亮指纹光斑时不压暗背景画面）；已补齐 `freedreno_icd.{aarch64,x86}.json` 与原生 D3D11/Turnip 串流修复 |
+| **GPU / 显示** | `Adreno740 v2.19.26.8` (D3D11/D3D12/GL/Vulkan/OpenCL) | ✅ 可用 | 1440×3200 120Hz OLED、MPO3 直接翻转、UBWC 4.0、FurMark 实测 **80 → 103 FPS (+28.8%)**；内置 `TOPAZGPU_NR_SOCRATES_FOD_HBM (0x10F0)` **原厂 1000-nit 硬件局部 HBM (LHBM)**（修复亮屏后首次按压偶发全屏黑屏）、**OLED 平滑亮度渐变**，并新增 12 组 **DPU9 QSEED4 零拷贝硬件缩放分辨率**（含与安卓 FHD+ 同款的 20:9 等比例 `2400×1080` / `1080×2400` 及 `2560×1440`、`1920×1080`、`1280×720` 等，兼容独占全屏游戏与软件）；已补齐 `freedreno_icd.{aarch64,x86}.json` 与原生 D3D11/Turnip 串流修复 |
 | **视频编解码** | `QcomIris.sys v2.7.0.0` + `WinQcomIrisMft.dll` | ✅ 可用 | SM8550 Iris v3 VPU（`ACPI\SHNG0008`），1080p120 HEVC Level 6.1 硬件编码：阶段 A 去拷贝/64B 字拷贝/WC DMA 实测 **3.02 ms（331 FPS）**，阶段 B Adreno740→VPU30 硬件零拷贝实测 **2.29 ms（437 FPS）**；安装脚本自动注册 64/32 位 COM MFT |
 | **5G 蜂窝基带** | `SocratesModem.sys` + `SocratesNet.sys v3.0.2.0` (MBBCx 1.0) | ✅ 可用 | 原生 Windows 11 **5G** 图标、5G NR SA/LTE、双卡切换与 `ActiveSlot` 持久化、免切卡双槽零 PII 运营商识别、CMCC/CUCC 稳定重连、IPA v5.5 零拷贝、100% 内存 RMTFS/TFTP（**零 UFS NV 写入**）；独立仓库：[SM8550-WoA-Modem](https://github.com/Huajidows/SM8550-WoA-Modem) |
 | **四摄原生相机** | `K60CamHal.sys` + `K60CamSource.dll` (Win11 Virtual Camera) | ✅ 可用 | 主摄 IMX800 / 前置 OV16A1Q / 超广角 OV08D10 / 微距 OV02B10 **全满帧 30 FPS（含 1080p）**、12.6MP/8MP/4MP/2MP 4 帧 ZSL 独立拍照（~0.30s 快门）、4 线程 Soft-ISP v2 + Auto-HDR LTM + CDAF、10/10 专业模式与 **PM8550 闪光/补光灯**、冷重启 `_PLD` 持久化；独立仓库：[SM8550-WoA-Camera](https://github.com/Huajidows/SM8550-WoA-Camera) |
-| **触摸屏** | `GoodixBerlinTouch.sys v1.1.0.2` | ✅ 可用 | SPI Goodix Berlin GT9916 多点触控；新增息屏低功耗 `0xA6` 手势模式，原生支持**双击亮屏（`0xCC`）与指纹区唤醒（`0x46`，含 800ms 息屏稳定期、有效触摸面积校验与 80ms 防毛刺确认）**，经 `HID\GDIX9916&Col02` Modern Standby 唤醒并暴露 `\\.\GoodixTouch` 控制接口与注册表持久化 |
-| **指纹 / Windows Hello** | `GoodixFod.sys v0.4.2.3` + `GoodixFodEngine.dll` + `GoodixFodOverlay.exe` | ✅ 可用 | Goodix 屏下光学（OFILM 模组，`gfsocrates` TA，由 `@WWK-QwQ` 贡献并联合优化）；联动 `Adreno740 v2.19.26.5` **原厂 1000-nit 硬件 LHBM 光斑**（按下 70ms 稳定后触发，自动适配全亮度区间与横竖屏）；具备 **Modern Standby (S0ix) 唤醒 `ldob9` 供电保活、两级传感器自恢复与锁屏无人静置零误报保护**、13 秒极速满录、一触秒解（媲美原生安卓）、删除后 TA 孤儿模板自动清理（单组上限 5 枚）；`Extract-SocratesFirmware.py` 已支持一键从本机无损提取 `gfsocrates.elf` 与 `goodix_persist/`；详见 [`drivers/GoodixFod/README.md`](drivers/GoodixFod/README.md) |
+| **触摸屏** | `GoodixBerlinTouch.sys v1.1.0.3` | ✅ 可用 | SPI Goodix Berlin GT9916 多点触控；新增息屏低功耗 `0xA6` 手势模式，原生支持**双击亮屏（`0xCC`）与指纹区按压唤醒（`0x46`，按真机 GT9916R 标定 `area>=4`、指纹区框与 60ms 连续帧防毛刺确认 + 800ms 息屏稳定期）**，经 `HID\GDIX9916&Col02` Modern Standby 唤醒并暴露 `\\.\GoodixTouch` 控制接口与注册表持久化 |
+| **指纹 / Windows Hello** | `GoodixFod.sys v0.4.2.3` + `GoodixFodEngine.dll` + `GoodixFodOverlay.exe` | ✅ 可用 | Goodix 屏下光学（OFILM 模组，`gfsocrates` TA，由 `@WWK-QwQ` 贡献并联合优化）；联动 `Adreno740 v2.19.26.8` **原厂 1000-nit 硬件 LHBM 光斑**（按下 70ms 稳定后触发，自动适配全亮度区间与横竖屏）；具备 **Modern Standby (S0ix) 唤醒 `ldob9` 供电保活、两级传感器自恢复与锁屏无人静置零误报保护**、13 秒极速满录、一触秒解（媲美原生安卓）、删除后 TA 孤儿模板自动清理（单组上限 5 枚）；`Extract-SocratesFirmware.py` 已支持一键从本机无损提取 `gfsocrates.elf` 与 `goodix_persist/`；详见 [`drivers/GoodixFod/README.md`](drivers/GoodixFod/README.md) |
 | **音频 / ADSP / 快充** | `SocratesAdsp.sys` + `QcomAudio.sys v2.5.4.0` | ✅ 可用 | ADSP 启动、双 CS35L41 扬声器/WCD9380 麦克风、FastRPC `sensorspd`、`\Callback\SocratesModemIpcc` 共享中断、FreePPS 快充与 `\\.\SocratesCharge` 全电量旁路供电 (`ForceBypass`)；**新增亮/息屏状态同步（`XM_PROP_FB_BLANK_STATE`）与 `XM_PROP_THERMAL_TEMP` 轮询，唤醒 ADSP `fg_monitor_work` 每 10~20 秒实时读取外置电量计并按原厂 `BATT_CAPACITY` 上报（兼容澎湃 1/2/3 各底包枚举偏移）** |
 | **传感器** | `QcomSensors.sys v2.2.7.0` | ✅ 可用 | 3D 加速度计自动旋转 + 环境光传感器（ALS）；安装脚本自动调用 `tools/enable-socrates-sensors.ps1` 创建 `ROOT\QcomSensors` 节点（绕过 SSDT `_STA=0`） |
 | **电源 / 电池** | `QcomPower.sys v2.1.10.0` | ✅ 可用 | 彻底解除单电芯套用双电芯 `FG1_RM/FCC` 的历史误差，与安卓原生电量 **1:1 实时对齐**（实测满电 100%、重启对比安卓零偏差、12W FurMark 烤机温度与剩余电量每 10~20 秒平稳实时刷新、完整兼容 5000 mAh 原装与 6000 mAh 扩容电池）；停充/旁路时原生同步「已接通电源，未充电」 |
 | **性能 / 温控** | `SM8550Perf.sys v2.3.5.0` | ✅ 可用 | 同步上游 `ca1cb7e` 修复 EMA 过冲粘滞满频与 S0ix 深度休眠，支持 Prime X3 封顶与独立三档温控，完整保留 `\\.\SM8550Perf` 控制中心温控策略 ABI |
 | **USB** | `QcomUsb.sys` | ✅ 可用 | USB 控制器正常工作 |
 | **蓝牙** | `QcomBt7850.sys` | ✅ 可用 | FastConnect 7800 蓝牙（需通过提取脚本从本机获取 `qca/hmtbtfw20.tlv` & `hmtnv20.bin`） |
-| **实体按键** | `ShengKeys.sys v2.4.0.0` | ✅ 可用 | 音量键/电源键 HID、支持 `\\.\ShengKeys` 无重启热映射、HID 鼠标集合 (`Col06`) 与电源+音量防误熄屏组合键 |
+| **实体按键** | `ShengKeys.sys v2.4.2.0` | ✅ 可用 | 音量键/电源键 HID、支持 `\\.\ShengKeys` 无重启热映射、HID 鼠标集合 (`Col06`)、双向防误熄屏组合键（先按音量再按电源或先按电源再按音量均不误关屏），以及 **Collection 7 原生 4 秒长按电源键滑动关机（`SlideToShutDown.exe`）** |
 | **Wi-Fi 7** | FastConnect 7800 (`WCN7850`, `qcwlanhmt8380` `1.0.4458.2600`) | ✅ 可用（需单独获取） | 微软 WHQL 签名闭源驱动，可从 [SharkyWoA/SharkyWoA-sheng Releases](https://github.com/SharkyWoA/SharkyWoA-sheng/releases)（`dist/drivers/QcomWcn7850Wifi/`）或 [Microsoft Update Catalog](https://www.catalog.update.microsoft.com/Search.aspx?q=Qualcomm+FastConnect+7800) 获取；开源备选：[UniXNU/Ath12kWifi](https://github.com/UniXNU/Ath12kWifi) |
 
 ---
@@ -51,13 +51,13 @@ WoA-socrates/
 │   ├── NO-FORMAT-SHRINK.md           # 保留 Android 数据的免格式化 F2FS 缩容参考（进阶）
 │   └── PORTING_AUDIT.md              # 移植核查记录
 ├── drivers/
-│   ├── Adreno740/          # Adreno 740 KMD 源码 (v2.19.26.5, 含 socrates OLED/1000-nit LHBM 与 P1 UMD 补丁)
+│   ├── Adreno740/          # Adreno 740 KMD 源码 (v2.19.26.8, 含 socrates OLED/1000-nit LHBM、平滑亮度渐变、QSEED4 缩放分辨率与 P1 UMD 补丁)
 │   ├── QcomIris/           # SM8550 Iris v3 VPU 编解码 KMD + WinQcomIrisMft 源码 (v2.7.0.0)
 │   ├── SM8550Perf/         # SM8550 频率/温控调度驱动源码 (v2.3.5.0)
-│   ├── QcomPower/          # 电源电池驱动 (v2.1.10.0) 与实体键 ShengKeys 驱动源码 (v2.4.0.0)
+│   ├── QcomPower/          # 电源电池驱动 (v2.1.10.0) 与实体键 ShengKeys 驱动源码 (v2.4.2.0)
 │   ├── K60Camera/          # 原生四摄驱动 (K60CamHal.sys + K60CamSource.dll + Soft-ISP v2 + PM8550 闪光灯)
 │   ├── SocratesModem/      # 5G 基带常驻驱动 (SocratesModem.sys) + MBBCx 网卡 (SocratesNet.sys v3.0.2.0)
-│   ├── GoodixBerlinTouch/  # Goodix Berlin SPI 触控与双击/指纹区低功耗唤醒驱动源码 (v1.1.0.2)
+│   ├── GoodixBerlinTouch/  # Goodix Berlin SPI 触控与双击/指纹区低功耗唤醒驱动源码 (v1.1.0.3)
 │   ├── GoodixFod/          # Goodix 屏下光学 Windows Hello 指纹栈源码 (v0.4.2.3: WBDI + WBF 引擎 + LHBM FOD 覆盖层)
 │   ├── QcomUsb/            # USB 驱动源码
 │   ├── SocratesAdsp/       # ADSP 加载驱动源码

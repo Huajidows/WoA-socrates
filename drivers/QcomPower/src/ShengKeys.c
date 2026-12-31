@@ -268,6 +268,23 @@ static const uint8_t g_KeysReportDesc[] = {
     0x95, 0x02,       /*     Report Count (2) */
     0x81, 0x06,       /*     Input (Data, Var, Rel) */
     0xC0,             /*   End Collection */
+    0xC0,             /* End Collection */
+
+    /* Collection 7: Portable Device Control (Report ID 7 -> inbox buttonconverter.sys -> 4s hold SlideToShutDown) */
+    0x05, 0x01,       /* Usage Page (Generic Desktop) */
+    0x09, 0x0D,       /* Usage (Portable Device Control) */
+    0xA1, 0x01,       /* Collection (Application) */
+    0x85, 0x07,       /*   Report ID (7) */
+    0x05, 0x01,       /*   Usage Page (Generic Desktop) */
+    0x09, 0x81,       /*   Usage (System Power Down) */
+    0x15, 0x00,       /*   Logical Minimum (0) */
+    0x25, 0x01,       /*   Logical Maximum (1) */
+    0x75, 0x01,       /*   Report Size (1) */
+    0x95, 0x01,       /*   Report Count (1) */
+    0x81, 0x02,       /*   Input (Data, Var, Abs) */
+    0x75, 0x07,       /*   Report Size (7) */
+    0x95, 0x01,       /*   Report Count (1) */
+    0x81, 0x03,       /*   Input (Const) */
     0xC0              /* End Collection */
 };
 
@@ -301,6 +318,8 @@ typedef struct _KEYS_EXT {
     volatile LONG  resume_pending;
     volatile ULONG isr_latched_pon;
     volatile ULONG isr_latched_gpio;
+    volatile ULONG isr_clr_pon;
+    volatile ULONG isr_clr_gpio;
     uint32_t       pdc_ver;
     KEVENT         stop_ev;
     KEVENT         wake_ev;
@@ -442,6 +461,12 @@ static void emit_report(KEYS_EXT *ext, uint8_t report_id, uint8_t bits) {
 
 static void emit_batch(KEYS_EXT *ext, const SK_PKT_BATCH *b) {
     for (uint8_t i = 0; i < b->count; i++) {
+        /* Give inbox buttonconverter.sys a crisp 25ms make->break pulse on short-tap Power replay */
+        if (i > 0U &&
+            b->lens[i - 1U] == 2U && b->data[i - 1U][0] == SK_RID_PORTABLE_PWR && b->data[i - 1U][1] == 1U &&
+            b->lens[i] == 2U && b->data[i][0] == SK_RID_PORTABLE_PWR && b->data[i][1] == 0U) {
+            ws_sleep_ms(25U);
+        }
         emit_report_ex(ext, b->data[i], b->lens[i]);
     }
 }
@@ -705,18 +730,20 @@ static VOID KeysWorkRoutine(PDEVICE_OBJECT Dev, PVOID Ctx) {
     }
 
     /* Clear latched SPMI peripheral IRQs at PASSIVE_LEVEL (never spin 5ms inside DIRQL ISR!) */
-    ULONG lpon  = __atomic_exchange_n(&ext->isr_latched_pon, 0U, __ATOMIC_ACQ_REL);
-    ULONG lgpio = __atomic_exchange_n(&ext->isr_latched_gpio, 0U, __ATOMIC_ACQ_REL);
-    if (lpon && ext->pon_apid >= 0) {
+    ULONG lpon      = __atomic_exchange_n(&ext->isr_latched_pon, 0U, __ATOMIC_ACQ_REL);
+    ULONG lgpio     = __atomic_exchange_n(&ext->isr_latched_gpio, 0U, __ATOMIC_ACQ_REL);
+    ULONG lpon_clr  = __atomic_exchange_n(&ext->isr_clr_pon, 0U, __ATOMIC_ACQ_REL);
+    ULONG lgpio_clr = __atomic_exchange_n(&ext->isr_clr_gpio, 0U, __ATOMIC_ACQ_REL);
+    if (lpon_clr && ext->pon_apid >= 0) {
         for (int tries = 0; tries < 3; tries++) {
-            if (spmi_chn_write8(ext, ext->pon_apid, REG_LATCHED_CLR, (uint8_t)lpon)) break;
+            if (spmi_chn_write8(ext, ext->pon_apid, REG_LATCHED_CLR, (uint8_t)lpon_clr)) break;
             ws_sleep_ms(2);
         }
         mmio_write32(ext->chn_va, (uint32_t)ext->pon_apid * SPMI_CHNL_STRIDE + SPMI_ACC_ENABLE, 1U);
     }
-    if (lgpio && ext->gpio_apid >= 0) {
+    if (lgpio_clr && ext->gpio_apid >= 0) {
         for (int tries = 0; tries < 3; tries++) {
-            if (spmi_chn_write8(ext, ext->gpio_apid, REG_LATCHED_CLR, (uint8_t)lgpio)) break;
+            if (spmi_chn_write8(ext, ext->gpio_apid, REG_LATCHED_CLR, (uint8_t)lgpio_clr)) break;
             ws_sleep_ms(2);
         }
         mmio_write32(ext->chn_va, (uint32_t)ext->gpio_apid * SPMI_CHNL_STRIDE + SPMI_ACC_ENABLE, 1U);
@@ -729,44 +756,51 @@ static VOID KeysWorkRoutine(PDEVICE_OBJECT Dev, PVOID Ctx) {
     batch.count = 0U;
     BOOLEAN needWake = FALSE;
 
-    if (cur != prev) {
+    BOOLEAN tap_pwr = ((lpon & BIT_POWER) != 0U) && !(prev & MASK_POWER) && !(cur & MASK_POWER);
+    BOOLEAN tap_vu  = ((lgpio & BIT_GPIO_VOLUP) != 0U) && !(prev & MASK_VOL_UP) && !(cur & MASK_VOL_UP);
+    BOOLEAN tap_vd  = ((lpon & BIT_RESIN_VOLDN) != 0U) && !(prev & MASK_VOL_DOWN) && !(cur & MASK_VOL_DOWN);
+
+    if (cur != prev || tap_pwr || tap_vu || tap_vd) {
         ext->last_mask = cur;
         KIRQL irql = KeAcquireSpinLockRaiseToDpc(&ext->cfg_lock);
-        /* Process Power edge BEFORE Volume edges so simultaneous Power+Vol immediately triggers chord! */
-        if ((cur & MASK_POWER) != (prev & MASK_POWER)) {
-            sk_rt_on_power_edge(&ext->rt, (cur & MASK_POWER) ? 1 : 0, now, sk_batch_emit, &batch);
+        /*
+         * 1. Rising edges first (Power before Volume): ensures simultaneous or cross-edge
+         *    Power+Volume transitions always overlap and trigger the chord instead of sleeping.
+         */
+        if ((cur & MASK_POWER) && !(prev & MASK_POWER)) {
+            sk_rt_on_power_edge(&ext->rt, 1, now, sk_batch_emit, &batch);
         }
-        if ((cur & MASK_VOL_UP) != (prev & MASK_VOL_UP)) {
-            sk_rt_on_edge(&ext->rt, SK_BTN_VOL_UP, (cur & MASK_VOL_UP) ? 1 : 0, now, sk_batch_emit, &batch);
+        if ((cur & MASK_VOL_UP) && !(prev & MASK_VOL_UP)) {
+            sk_rt_on_edge(&ext->rt, SK_BTN_VOL_UP, 1, now, sk_batch_emit, &batch);
         }
-        if ((cur & MASK_VOL_DOWN) != (prev & MASK_VOL_DOWN)) {
-            sk_rt_on_edge(&ext->rt, SK_BTN_VOL_DOWN, (cur & MASK_VOL_DOWN) ? 1 : 0, now, sk_batch_emit, &batch);
+        if ((cur & MASK_VOL_DOWN) && !(prev & MASK_VOL_DOWN)) {
+            sk_rt_on_edge(&ext->rt, SK_BTN_VOL_DOWN, 1, now, sk_batch_emit, &batch);
+        }
+        /*
+         * 2. Brief taps that already released before WorkItem ran: dispatch all presses
+         *    before all releases so ultra-fast Power+Volume chords never emit Power sleep.
+         */
+        if (tap_pwr) sk_rt_on_power_edge(&ext->rt, 1, now, sk_batch_emit, &batch);
+        if (tap_vu)  sk_rt_on_edge(&ext->rt, SK_BTN_VOL_UP, 1, now, sk_batch_emit, &batch);
+        if (tap_vd)  sk_rt_on_edge(&ext->rt, SK_BTN_VOL_DOWN, 1, now, sk_batch_emit, &batch);
+        if (tap_vu)  sk_rt_on_edge(&ext->rt, SK_BTN_VOL_UP, 0, now, sk_batch_emit, &batch);
+        if (tap_vd)  sk_rt_on_edge(&ext->rt, SK_BTN_VOL_DOWN, 0, now, sk_batch_emit, &batch);
+        if (tap_pwr) sk_rt_on_power_edge(&ext->rt, 0, now, sk_batch_emit, &batch);
+        /*
+         * 3. Falling edges last (Volume before Power).
+         */
+        if (!(cur & MASK_VOL_UP) && (prev & MASK_VOL_UP)) {
+            sk_rt_on_edge(&ext->rt, SK_BTN_VOL_UP, 0, now, sk_batch_emit, &batch);
+        }
+        if (!(cur & MASK_VOL_DOWN) && (prev & MASK_VOL_DOWN)) {
+            sk_rt_on_edge(&ext->rt, SK_BTN_VOL_DOWN, 0, now, sk_batch_emit, &batch);
+        }
+        if (!(cur & MASK_POWER) && (prev & MASK_POWER)) {
+            sk_rt_on_power_edge(&ext->rt, 0, now, sk_batch_emit, &batch);
         }
         needWake = (sk_rt_next_deadline_ms(&ext->rt) != 0ULL);
         KeReleaseSpinLock(&ext->cfg_lock, irql);
         emit_batch(ext, &batch);
-    } else {
-        /* Synthesize clean press+release for brief taps that already released before WorkItem ran */
-        if (((lpon & BIT_POWER) && !(cur & MASK_POWER)) ||
-            ((lpon & BIT_RESIN_VOLDN) && !(cur & MASK_VOL_DOWN)) ||
-            ((lgpio & BIT_GPIO_VOLUP) && !(cur & MASK_VOL_UP))) {
-            KIRQL irql = KeAcquireSpinLockRaiseToDpc(&ext->cfg_lock);
-            if ((lpon & BIT_POWER) && !(cur & MASK_POWER)) {
-                sk_rt_on_power_edge(&ext->rt, 1, now, sk_batch_emit, &batch);
-                sk_rt_on_power_edge(&ext->rt, 0, now, sk_batch_emit, &batch);
-            }
-            if ((lgpio & BIT_GPIO_VOLUP) && !(cur & MASK_VOL_UP)) {
-                sk_rt_on_edge(&ext->rt, SK_BTN_VOL_UP, 1, now, sk_batch_emit, &batch);
-                sk_rt_on_edge(&ext->rt, SK_BTN_VOL_UP, 0, now, sk_batch_emit, &batch);
-            }
-            if ((lpon & BIT_RESIN_VOLDN) && !(cur & MASK_VOL_DOWN)) {
-                sk_rt_on_edge(&ext->rt, SK_BTN_VOL_DOWN, 1, now, sk_batch_emit, &batch);
-                sk_rt_on_edge(&ext->rt, SK_BTN_VOL_DOWN, 0, now, sk_batch_emit, &batch);
-            }
-            needWake = (sk_rt_next_deadline_ms(&ext->rt) != 0ULL);
-            KeReleaseSpinLock(&ext->cfg_lock, irql);
-            emit_batch(ext, &batch);
-        }
     }
     if (needWake) {
         KeSetEvent(&ext->wake_ev, 0, FALSE);
@@ -775,8 +809,8 @@ static VOID KeysWorkRoutine(PDEVICE_OBJECT Dev, PVOID Ctx) {
     /* Clear work_queued ONLY after all SPMI writes complete (prevents concurrent re-entry on same work_item!) */
     __atomic_store_n(&ext->work_queued, 0, __ATOMIC_SEQ_CST);
     if (__atomic_load_n(&ext->stopping, __ATOMIC_ACQUIRE) == 0 &&
-        (__atomic_load_n(&ext->isr_latched_pon, __ATOMIC_ACQUIRE) != 0U ||
-         __atomic_load_n(&ext->isr_latched_gpio, __ATOMIC_ACQUIRE) != 0U ||
+        (__atomic_load_n(&ext->isr_clr_pon, __ATOMIC_ACQUIRE) != 0U ||
+         __atomic_load_n(&ext->isr_clr_gpio, __ATOMIC_ACQUIRE) != 0U ||
          __atomic_load_n(&ext->resume_pending, __ATOMIC_ACQUIRE) != 0)) {
         KeInsertQueueDpc(&ext->irq_dpc, NULL, NULL);
     }
@@ -880,10 +914,13 @@ static BOOLEAN KeysIsr(PKINTERRUPT Interrupt, PVOID ServiceContext) {
             /* Mask APID in DIRQL and defer SPMI peripheral write (REG_LATCHED_CLR) to CriticalWorkQueue */
             mmio_write32(ext->chn_va, off + SPMI_ACC_ENABLE, 0U);
             mmio_write32(ext->chn_va, off + SPMI_IRQ_CLEAR, st ? st : 0xFFU);
-            if (apid == ext->pon_apid)
-                __atomic_fetch_or(&ext->isr_latched_pon, st ? st : (BIT_POWER | BIT_RESIN_VOLDN), __ATOMIC_RELEASE);
-            else if (apid == ext->gpio_apid)
-                __atomic_fetch_or(&ext->isr_latched_gpio, st ? st : BIT_GPIO_VOLUP, __ATOMIC_RELEASE);
+            if (apid == ext->pon_apid) {
+                __atomic_fetch_or(&ext->isr_clr_pon, st ? st : (BIT_POWER | BIT_RESIN_VOLDN), __ATOMIC_RELEASE);
+                if (st) __atomic_fetch_or(&ext->isr_latched_pon, st, __ATOMIC_RELEASE);
+            } else if (apid == ext->gpio_apid) {
+                __atomic_fetch_or(&ext->isr_clr_gpio, st ? st : BIT_GPIO_VOLUP, __ATOMIC_RELEASE);
+                if (st) __atomic_fetch_or(&ext->isr_latched_gpio, st, __ATOMIC_RELEASE);
+            }
             ours = TRUE;
         }
     }
@@ -1018,7 +1055,7 @@ static NTSTATUS KeysStart(PDEVICE_OBJECT Dev, PDEVICE_OBJECT Pdo, KEYS_EXT *ext)
         (void)ObReferenceObjectByHandle(th, 0x001FFFFFUL, NULL, KernelMode, &ext->wd_thread, NULL);
         ZwClose(th);
     }
-    ws_log_write(L"\\??\\C:\\Users\\Public\\winsheng_keys.log", "KeysStart v2.4.0.0: OK PDC SPI 481 + Hall Lid + HID Kbd/Vendor/ExtCons/Mouse + PowerCombos + HotReload\r\n");
+    ws_log_write(L"\\??\\C:\\Users\\Public\\winsheng_keys.log", "KeysStart v2.4.2.0: OK PDC SPI 481 + Hall Lid + HID Kbd/Vendor/ExtCons/Mouse + PortablePwr(SlideToShutDown) + BiDir PowerCombos\r\n");
     return STATUS_SUCCESS;
 }
 
