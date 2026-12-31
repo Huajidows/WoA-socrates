@@ -1,0 +1,82 @@
+; GoodixFod.inf - Goodix FOD (OFILM module) Windows Hello WBDI fingerprint driver + WBF Engine Adapter
+; for Redmi K60 Pro (socrates, SM8550, Goodix gfsocrates optical under-display sensor)
+; INF style follows the WoA-socrates driver set; catalog is signed with the repo test cert.
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = Biometric
+ClassGuid   = {53D29EF7-377C-4D14-864B-EB3A85769359}
+Provider    = %ManufacturerName%
+DriverVer   = 12/31/2026,0.4.1.0
+CatalogFile = GoodixFod.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DriverCopy   = 12
+EngineCopy   = 11,WinBioPlugins
+
+[SourceDisksNames]
+1 = %DiskName%
+
+[SourceDisksFiles]
+GoodixFod.sys = 1
+GoodixFodEngine.dll = 1
+
+[Manufacturer]
+%ManufacturerName% = Standard,NTARM64
+
+[Standard.NTARM64]
+%DeviceDesc% = GoodixFod_Inst, ROOT\GOODIX_FOD
+
+[GoodixFod_Inst.NT]
+CopyFiles = DriverCopy, EngineCopy
+
+[DriverCopy]
+GoodixFod.sys
+
+[EngineCopy]
+GoodixFodEngine.dll
+
+[GoodixFod_Inst.NT.HW]
+AddReg = Biometric_Device_AddReg, DriverPlugInAddReg, DatabaseAddReg
+
+[GoodixFod_Inst.NT.Services]
+AddService = GoodixFod, 0x00000002, GoodixFod_Service
+
+[GoodixFod_Service]
+DisplayName   = %DeviceDesc%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %12%\GoodixFod.sys
+
+[Biometric_Device_AddReg]
+HKR,,"DeviceCharacteristics",0x10001,0x0100
+HKR,,"Security",,"D:P(A;;GA;;;BA)(A;;GA;;;SY)"
+HKR,,"Exclusive",0x10001,1
+
+[DriverPlugInAddReg]
+HKR,WinBio\Configurations,DefaultConfiguration,,"0"
+HKR,WinBio\Configurations\0,SensorMode,0x10001,1
+HKR,WinBio\Configurations\0,SystemSensor,0x10001,1
+HKR,WinBio\Configurations\0,AutoHold,0x10001,1
+HKR,WinBio\Configurations\0,BiometricType,0x10001,8
+HKR,WinBio\Configurations\0,SensorAdapterBinary,,"WinBioSensorAdapter.DLL"
+HKR,WinBio\Configurations\0,EngineAdapterBinary,,"GoodixFodEngine.dll"
+HKR,WinBio\Configurations\0,StorageAdapterBinary,,"WinBioStorageAdapter.DLL"
+HKR,WinBio\Configurations\0,DatabaseId,,"53C0A7F4-2F8C-4C1A-9B6D-534F43524154"
+
+[DatabaseAddReg]
+HKLM,System\CurrentControlSet\Services\WbioSrvc\Databases\{53C0A7F4-2F8C-4C1A-9B6D-534F43524154},BiometricType,0x00010001,0x00000008
+HKLM,System\CurrentControlSet\Services\WbioSrvc\Databases\{53C0A7F4-2F8C-4C1A-9B6D-534F43524154},Attributes,0x00010001,0x00000001
+HKLM,System\CurrentControlSet\Services\WbioSrvc\Databases\{53C0A7F4-2F8C-4C1A-9B6D-534F43524154},Format,,"00000000-0000-0000-0000-000000000000"
+HKLM,System\CurrentControlSet\Services\WbioSrvc\Databases\{53C0A7F4-2F8C-4C1A-9B6D-534F43524154},InitialSize,0x00010001,0x00000020
+HKLM,System\CurrentControlSet\Services\WbioSrvc\Databases\{53C0A7F4-2F8C-4C1A-9B6D-534F43524154},AutoCreate,0x00010001,0x00000001
+HKLM,System\CurrentControlSet\Services\WbioSrvc\Databases\{53C0A7F4-2F8C-4C1A-9B6D-534F43524154},AutoName,0x00010001,0x00000001
+HKLM,System\CurrentControlSet\Services\WbioSrvc\Databases\{53C0A7F4-2F8C-4C1A-9B6D-534F43524154},FilePath,,""
+HKLM,System\CurrentControlSet\Services\WbioSrvc\Databases\{53C0A7F4-2F8C-4C1A-9B6D-534F43524154},ConnectionString,,""
+
+[Strings]
+ManufacturerName = "Socrates"
+DiskName         = "Socrates Goodix FOD Fingerprint Driver Disk"
+DeviceDesc       = "Redmi K60 Pro Goodix FOD Fingerprint Sensor (Socrates)"

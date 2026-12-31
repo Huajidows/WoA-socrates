@@ -11,7 +11,9 @@
     5. Installs and registers SocratesModem.sys (AUTO_START) and SocratesNet (MBBCx 5G).
     6. Installs and registers K60CamHal.sys (AUTO_START) + 4 Windows 11 Native Virtual Cameras.
     7. Creates ROOT\QcomSensors via tools\enable-socrates-sensors.ps1 (ALS + auto-rotation).
-    8. Verifies all 18 required firmware and Vulkan ICD files are in place.
+    8. Installs the GoodixFod Windows Hello fingerprint stack (WBDI driver + WBF engine adapter
+       + FOD illumination service) via tools\Install-GoodixFod.ps1 when drivers\GoodixFod exists.
+    9. Verifies all 18 required firmware and Vulkan ICD files are in place.
 #>
 param(
     [switch]$SkipModem,
@@ -19,7 +21,8 @@ param(
     [switch]$SkipCerts,
     [switch]$SkipFirmware,
     [switch]$SkipIris,
-    [switch]$SkipSensors
+    [switch]$SkipSensors,
+    [switch]$SkipFingerprint
 )
 
 $ErrorActionPreference = "Stop"
@@ -191,7 +194,25 @@ if (-not $SkipSensors) {
     }
 }
 
-# 7. Preflight verification of all 18 required firmware & Vulkan ICD files
+# 7. Windows Hello fingerprint: GoodixFod WBDI driver + WBF engine adapter + FOD overlay
+if (-not $SkipFingerprint) {
+    $fpDir    = Join-Path $Root "drivers\GoodixFod"
+    $fpInst   = Join-Path $Root "tools\Install-GoodixFod.ps1"
+    $fpInf    = Join-Path $fpDir "GoodixFod.inf"
+    if ((Test-Path -LiteralPath $fpInf) -and (Test-Path -LiteralPath $fpInst)) {
+        Write-Host "[FP] Installing GoodixFod Windows Hello fingerprint stack ..." -ForegroundColor Green
+        try {
+            & $fpInst -Root $Root
+        } catch {
+            Write-Warning "GoodixFod fingerprint installation failed: $($_.Exception.Message)"
+            Write-Warning "Fix the issue above (or rerun tools\Install-GoodixFod.ps1) and try again."
+        }
+    } else {
+        Write-Warning "GoodixFod driver/installer not found (drivers\GoodixFod or tools\Install-GoodixFod.ps1); skipping fingerprint."
+    }
+}
+
+# 8. Preflight verification of all 18 required firmware & Vulkan ICD files
 $need = @(
     "$drvRoot\adreno740\gmu_gen70200.bin",
     "$drvRoot\adreno740\a740_sqe.fw",

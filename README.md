@@ -26,6 +26,7 @@
 | **5G 蜂窝基带** | `SocratesModem.sys` + `SocratesNet.sys v3.0.2.0` (MBBCx 1.0) | ✅ 可用 | 原生 Windows 11 **5G** 图标、5G NR SA/LTE、双卡切换与 `ActiveSlot` 持久化、免切卡双槽零 PII 运营商识别、CMCC/CUCC 稳定重连、IPA v5.5 零拷贝、100% 内存 RMTFS/TFTP（**零 UFS NV 写入**）；独立仓库：[SM8550-WoA-Modem](https://github.com/Huajidows/SM8550-WoA-Modem) |
 | **四摄原生相机** | `K60CamHal.sys` + `K60CamSource.dll` (Win11 Virtual Camera) | ✅ 可用 | 主摄 IMX800 / 前置 OV16A1Q / 超广角 OV08D10 / 微距 OV02B10 **全满帧 30 FPS（含 1080p）**、12.6MP/8MP/4MP/2MP 4 帧 ZSL 独立拍照（~0.30s 快门）、4 线程 Soft-ISP v2 + Auto-HDR LTM + CDAF、10/10 专业模式与 **PM8550 闪光/补光灯**、冷重启 `_PLD` 持久化；独立仓库：[SM8550-WoA-Camera](https://github.com/Huajidows/SM8550-WoA-Camera) |
 | **触摸屏** | `GoodixBerlinTouch.sys` | ✅ 可用 | SPI Goodix Berlin 多点触控 |
+| **指纹 / Windows Hello** | `GoodixFod.sys` + `GoodixFodEngine.dll` + `GoodixFodOverlay.exe` | ✅ 可用 | Goodix 屏下光学（OFILM 模组，`gfsocrates` TA）；按下才亮白斑，60 ms settle 后 TRIGGER 抓拍；0.4.1 测试签名版已在 Windows 11 ARM64 26H2 上测试通过：录入/删除后重录与 TA 孤儿模板自动清理正常；解锁/锁屏零滑动/睡眠/冷重启沿用前序版本验证；TA 单组上限 5 枚，满 5 后需先在设置删一枚再新增；发布时需用仓库 `SocratesWoATest2026` 证书重签；详见 `drivers/GoodixFod/README.md` |
 | **音频 / ADSP / 快充** | `SocratesAdsp.sys` + `QcomAudio.sys v2.5.2.0` | ✅ 可用 | ADSP 启动、双 CS35L41 扬声器/WCD9380 麦克风、FastRPC `sensorspd`、`\Callback\SocratesModemIpcc` 共享中断、FreePPS 快充与 `\\.\SocratesCharge` 全电量旁路供电 (`ForceBypass`) |
 | **传感器** | `QcomSensors.sys v2.2.7.0` | ✅ 可用 | 3D 加速度计自动旋转 + 环境光传感器（ALS）；安装脚本自动调用 `tools/enable-socrates-sensors.ps1` 创建 `ROOT\QcomSensors` 节点（绕过 SSDT `_STA=0`） |
 | **电源 / 电池** | `QcomPower.sys v2.1.8.0` | ✅ 可用 | 实时电量/剩余时间修正、扩容电池识别、停充/旁路时原生同步「已接通电源，未充电」（自动去除充电闪电图标） |
@@ -56,11 +57,13 @@ WoA-socrates/
 │   ├── K60Camera/          # 原生四摄驱动 (K60CamHal.sys + K60CamSource.dll + Soft-ISP v2 + PM8550 闪光灯)
 │   ├── SocratesModem/      # 5G 基带常驻驱动 (SocratesModem.sys) + MBBCx 网卡 (SocratesNet.sys v3.0.2.0)
 │   ├── GoodixBerlinTouch/  # Goodix Berlin SPI 触控驱动源码
+│   ├── GoodixFod/          # Goodix 屏下光学 Windows Hello 指纹栈源码 (WBDI + WBF 引擎 + FOD 覆盖层)
 │   ├── QcomUsb/            # USB 驱动源码
 │   ├── SocratesAdsp/       # ADSP 加载驱动源码
 │   └── SocratesAudio/      # 音频、FastRPC、FreePPS 与全电量旁路供电驱动源码 (v2.5.2.0)
 ├── tools/
 │   ├── Install-SocratesDrivers.ps1   # 一键部署提取固件 + 导入证书 + 安装全套驱动（含 Iris MFT / 5G / 四摄 / 传感器）
+│   ├── Install-GoodixFod.ps1         # 安装 GoodixFod 指纹栈（WBDI + WBF 引擎 + FOD 覆盖层；由一键安装脚本调用）
 │   ├── Extract-SocratesFirmware.py   # 字节安全从本机安卓提取全部闭源固件（modem/modem_dtb/modem_pr/nv_ro/adsp/adsp_dtb/sensors/GPU/BT/VPU）
 │   ├── enable-socrates-sensors.ps1   # 创建 ROOT\QcomSensors 节点并绑定 QcomSensors.sys（激活 ALS + 自动旋转）
 │   ├── Prepare-OfflineWinRM.py       # 离线预配置本地子网 WinRM（及可选预制本地管理员 Unattend.xml，首登自动清理明文）
@@ -97,6 +100,8 @@ bcdedit /set testsigning on
 python tools/Extract-SocratesFirmware.py --out ./socrates_fw_extracted
 ```
 脚本将自动提取全部 6 个目录（`socrates_modem/` 含 `modem_dtb` / `modem_pr` / 只读 `nv_ro`、`socrates_adsp/` 含 `adsp_dtb`、`socrates_persist/sensors/`、`adreno740/`、`qca/`、`WinShengFw/`）。将 `socrates_fw_extracted\` 放在解压后的驱动包同级目录下，`Install-SocratesDrivers.ps1` 会自动全部部署到 `C:\Windows\System32\drivers\` 并执行 18 项完整性自检。
+
+> **Windows Hello 指纹**：GoodixFod 还需要 Goodix TA/校准文件 `gfsocrates.elf` + `goodix_persist/`（设备专有，不在仓库/Release 中）。请从你自己的 Redmi K60 Pro（Android）准备这些文件，放到 `drivers\GoodixFod\firmware\` 或包根 `firmware\`；`Install-SocratesDrivers.ps1` 会通过 `tools\Install-GoodixFod.ps1` 自动部署，并保留已有的 `goodix_state`。不要把 TA、校准文件、`goodix_state`、日志或设备标识提交到仓库，详见 `drivers/GoodixFod/README.md`。
 
 ### 3. 一键安装驱动包（在手机 Windows 11 管理员 PowerShell 运行）
 解压 GitHub Release **`v1.2.0`** 中的 `WoA-socrates-v1.2.0-arm64.zip`，进入目录执行：
