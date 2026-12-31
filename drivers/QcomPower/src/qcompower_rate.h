@@ -85,7 +85,7 @@ typedef struct _QCOMPWR_ENERGY_INTERP {
     uint8_t  initialized;
     uint8_t  using_fg12;
     uint8_t  last_usb_online;
-    uint8_t  reserved;
+    uint8_t  last_inhibited;
     uint32_t anchor_fg1_rm;
     uint32_t anchor_fg2_rm;
     uint32_t anchor_pct;
@@ -109,12 +109,15 @@ static inline uint32_t qcompower_interp_remaining_mwh(
     uint64_t dt_ms,
     uint32_t *out_pct)
 {
+    /* Dual-cell (sheng) anchors on FG1+FG2 RM; single-cell (socrates) anchors strictly on snap->Percent (FG1_RSOC). */
     uint8_t has_fg12 = ((snap->ValidMask & WINSHENG_BM_VALID_FG12) &&
+                        snap->Fg2FccMah > 0U &&
                         ((uint64_t)snap->Fg1FccMah + (uint64_t)snap->Fg2FccMah) > 0ULL) ? 1U : 0U;
     uint8_t usb_online = (snap->ValidMask & WINSHENG_BM_VALID_USB)
                        ? (snap->UsbOnline != 0U ? 1U : 0U)
                        : ((snap->BattStatus == WINSHENG_PSY_STATUS_CHARGING ||
                            snap->BattStatus == WINSHENG_PSY_STATUS_FULL) ? 1U : 0U);
+    uint8_t inhibited = (snap->ChargeInhibited != 0U) ? 1U : 0U;
 
     int fg_changed = has_fg12
                    ? (snap->Fg1RmMah != st->anchor_fg1_rm || snap->Fg2RmMah != st->anchor_fg2_rm)
@@ -124,10 +127,12 @@ static inline uint32_t qcompower_interp_remaining_mwh(
         full_mwh != st->anchor_full_mwh ||
         has_fg12 != st->using_fg12 ||
         usb_online != st->last_usb_online ||
+        inhibited != st->last_inhibited ||
         fg_changed) {
         st->initialized        = 1U;
         st->using_fg12         = has_fg12;
         st->last_usb_online    = usb_online;
+        st->last_inhibited     = inhibited;
         st->anchor_fg1_rm      = snap->Fg1RmMah;
         st->anchor_fg2_rm      = snap->Fg2RmMah;
         st->anchor_pct         = snap->Percent;
@@ -159,7 +164,8 @@ static inline uint32_t qcompower_interp_remaining_mwh(
         }
     }
 
-    int64_t max_dev_uwh = (int64_t)full_mwh * 250LL;
+    /* Single-cell socrates: bound smoothing to +/-8% (was +/-25%) so heavy 12W burn never stalls while preventing runaway drift. */
+    int64_t max_dev_uwh = has_fg12 ? ((int64_t)full_mwh * 250LL) : ((int64_t)full_mwh * 80LL);
     if (st->accum_uwh < -max_dev_uwh) st->accum_uwh = -max_dev_uwh;
     if (st->accum_uwh >  max_dev_uwh) st->accum_uwh =  max_dev_uwh;
 

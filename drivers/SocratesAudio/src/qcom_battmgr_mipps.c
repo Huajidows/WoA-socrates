@@ -310,6 +310,30 @@ uint32_t bm_compute_dual_fg_percent(uint32_t fg1_rm, uint32_t fg1_fcc,
     return (pct > 100U) ? 100U : pct;
 }
 
+uint32_t bm_compute_socrates_percent(uint32_t fg1_rsoc, int has_rsoc,
+                                     uint32_t cap_x100, int has_cap,
+                                     uint32_t fg1_rm, uint32_t fg1_fcc, int has_fg) {
+    /* Stock HyperOS on socrates displays BATT_CAPACITY (ADSP linearized battPerc/100,
+     * which reaches 100% cleanly at full charge), whereas FG1_RSOC tracks raw RM/FCC (~95% at full). */
+    if (has_cap && cap_x100 <= 10000U) {
+        uint32_t pct = (cap_x100 + 50U) / 100U;
+        return (pct > 100U) ? 100U : pct;
+    }
+    if (has_rsoc) {
+        if (fg1_rsoc <= 100U) {
+            return fg1_rsoc;
+        }
+        if (fg1_rsoc <= 10000U) {
+            uint32_t pct = (fg1_rsoc + 50U) / 100U;
+            return (pct > 100U) ? 100U : pct;
+        }
+    }
+    if (has_fg && fg1_fcc > 0U) {
+        return bm_compute_dual_fg_percent(fg1_rm, fg1_fcc, 0U, 0U, 0U, 1);
+    }
+    return 0U;
+}
+
 uint64_t bm_ucsi_supported_ntfy(uint16_t version, uint16_t features) {
     uint64_t ntfy = UCSI_NTFY_ALL_BASE;
     /* Xiaomi sheng ADSP UCSI v1.1 (0x0110) reports features=0x0000 in GET_CAPABILITY
@@ -381,6 +405,8 @@ void bm_client_init(BM_CLIENT *cli, const BM_IO_OPS *ops) {
     cli->smart_chg_wanted    = -1;
     cli->smart_chg_in_flight = -1;
     cli->kbd_last_sent       = -1;
+    cli->fb_blank_last_sent  = -1;
+    cli->fb_blank_in_flight  = -1;
     cli->work_snap.Magic     = WINSHENG_BATTMGR_MAGIC;
     cli->work_snap.Version   = WINSHENG_BATTMGR_VERSION;
 }
@@ -1419,6 +1445,11 @@ static const BM_REFRESH_ITEM kRefreshItems[] = {
 #if !(SOCRATES_ADSP_ONLY || SOCRATES_AUDIO)
     { BATTMGR_XM_PROPERTY_GET,  XM_BATT_FG2_RM,                 BM_TIER_FAST },
     { BATTMGR_XM_PROPERTY_GET,  XM_BATT_FG2_FCC,                BM_TIER_FAST },
+#else
+    { BATTMGR_XM_PROPERTY_GET,  XM_PROP_FG1_RSOC,               BM_TIER_FAST },
+    { BATTMGR_XM_PROPERTY_GET,  XM_PROP_SOC_DECIMAL,            BM_TIER_FAST },
+    { BATTMGR_XM_PROPERTY_GET,  XM_PROP_FG_RAW_SOC,             BM_TIER_FAST },
+    { BATTMGR_XM_PROPERTY_GET,  XM_PROP_THERMAL_TEMP,           BM_TIER_FAST },
 #endif
     { BATTMGR_BAT_PROPERTY_GET, XM_WIRE_BATT_CAPACITY,          BM_TIER_FAST },
     { BATTMGR_BAT_PROPERTY_GET, XM_WIRE_BATT_VOLT_NOW,          BM_TIER_FAST },
@@ -1595,7 +1626,52 @@ static void bm_refresh_apply_prop(BM_CLIENT *cli, uint32_t opcode, uint32_t prop
     if (opcode == BATTMGR_XM_PROPERTY_GET) {
         switch (prop) {
         case XM_BATT_FG1_RM:  cli->refresh_fg1_rm  = v; cli->refresh_fg_mask |= 0x01U; break;
-        case XM_BATT_FG1_FCC: cli->refresh_fg1_fcc = v; cli->refresh_fg_mask |= 0x02U; break;
+        case XM_BATT_FG1_FCC:
+            cli->refresh_fg1_fcc = v;
+            cli->refresh_fg_mask |= 0x02U;
+#if (SOCRATES_ADSP_ONLY || SOCRATES_AUDIO)
+            /* Auto-detect pre-OS3.0.303 socrates ADSP where 0x8b is FG1_SOH (1..100) rather than FG1_FCC (>1000) */
+            if (v >= 1U && v <= 100U) {
+                cli->socrates_legacy_xm_map = 1U;
+            } else if (v > 1000U) {
+                cli->socrates_legacy_xm_map = 0U;
+            }
+#endif
+            break;
+        case XM_PROP_FG1_RSOC:
+        case (XM_PROP_FG1_RSOC - 1U):
+            if ((prop == XM_PROP_FG1_RSOC && !cli->socrates_legacy_xm_map) ||
+                (prop == (XM_PROP_FG1_RSOC - 1U) && cli->socrates_legacy_xm_map)) {
+                if (v <= 10000U) {
+                    cli->refresh_fg1_rsoc    = v;
+                    cli->refresh_fg1_rsoc_ok = 1;
+                    cli->refresh_got_any     = 1;
+                }
+            }
+            break;
+        case XM_PROP_SOC_DECIMAL:
+        case (XM_PROP_SOC_DECIMAL - 1U):
+            if ((prop == XM_PROP_SOC_DECIMAL && !cli->socrates_legacy_xm_map) ||
+                (prop == (XM_PROP_SOC_DECIMAL - 1U) && cli->socrates_legacy_xm_map)) {
+                cli->refresh_soc_decimal    = v;
+                cli->refresh_soc_decimal_ok = 1;
+            }
+            break;
+        case XM_PROP_FG_RAW_SOC:
+        case (XM_PROP_FG_RAW_SOC - 1U):
+            if ((prop == XM_PROP_FG_RAW_SOC && !cli->socrates_legacy_xm_map) ||
+                (prop == (XM_PROP_FG_RAW_SOC - 1U) && cli->socrates_legacy_xm_map)) {
+                cli->refresh_fg_raw_soc    = v;
+                cli->refresh_fg_raw_soc_ok = 1;
+            }
+            break;
+        case XM_PROP_THERMAL_TEMP:
+        case (XM_PROP_THERMAL_TEMP - 1U):
+            if ((prop == XM_PROP_THERMAL_TEMP && !cli->socrates_legacy_xm_map) ||
+                (prop == (XM_PROP_THERMAL_TEMP - 1U) && cli->socrates_legacy_xm_map)) {
+                cli->refresh_thermal_temp = v;
+            }
+            break;
         case XM_BATT_FG2_RM:  cli->refresh_fg2_rm  = v; cli->refresh_fg_mask |= 0x04U; break;
         case XM_BATT_FG2_FCC: cli->refresh_fg2_fcc = v; cli->refresh_fg_mask |= 0x08U; break;
         case XM_BATT_REAL_TYPE:
@@ -1817,15 +1893,33 @@ static void bm_refresh_finish(BM_CLIENT *cli, WINSHENG_BATTMGR_SNAPSHOT *out_sna
 
     if (cli->refresh_got_any) {
 #if (SOCRATES_ADSP_ONLY || SOCRATES_AUDIO)
-        if ((cli->refresh_fg_mask & 0x03U) == 0x03U && cli->refresh_fg1_fcc > 0U) {
-            cur->Fg1RmMah  = cli->refresh_fg1_rm;
-            cur->Fg1FccMah = cli->refresh_fg1_fcc;
-            cur->Fg2RmMah  = 0U;
-            cur->Fg2FccMah = 0U;
-            cur->Percent   = bm_compute_dual_fg_percent(cli->refresh_fg1_rm, cli->refresh_fg1_fcc,
-                                                        0U, 0U,
-                                                        cli->refresh_cap_x100, 1);
-            cur->ValidMask |= (WINSHENG_BM_VALID_SOC | WINSHENG_BM_VALID_FG12);
+        if (1) {
+            int has_fg1 = ((cli->refresh_fg_mask & 0x03U) == 0x03U &&
+                           !cli->socrates_legacy_xm_map &&
+                           cli->refresh_fg1_fcc > 0U);
+            if (has_fg1) {
+                cur->Fg1RmMah  = cli->refresh_fg1_rm;
+                cur->Fg1FccMah = cli->refresh_fg1_fcc;
+                cur->Fg2RmMah  = 0U;
+                cur->Fg2FccMah = 0U;
+                cur->ValidMask |= WINSHENG_BM_VALID_FG12;
+                if (cur->FullMah == 0U) {
+                    uint32_t fcc_mah = (cli->refresh_fg1_fcc > 50000U)
+                                     ? ((cli->refresh_fg1_fcc + 500U) / 1000U)
+                                     : cli->refresh_fg1_fcc;
+                    if (fcc_mah >= 2000U && fcc_mah <= 20000U) {
+                        cur->FullMah = fcc_mah;
+                        cur->ValidMask |= WINSHENG_BM_VALID_DESIGN_FULL;
+                    }
+                }
+            }
+            if (cli->refresh_fg1_rsoc_ok || cli->refresh_cap_ok || has_fg1) {
+                cur->Percent = bm_compute_socrates_percent(
+                    cli->refresh_fg1_rsoc, cli->refresh_fg1_rsoc_ok,
+                    cli->refresh_cap_x100, cli->refresh_cap_ok,
+                    cli->refresh_fg1_rm, cli->refresh_fg1_fcc, has_fg1);
+                cur->ValidMask |= WINSHENG_BM_VALID_SOC;
+            }
         } else
 #endif
         if ((cli->refresh_fg_mask == 0x0FU) &&
@@ -2674,6 +2768,30 @@ static void bm_complete_battmgr_req(BM_CLIENT *cli, int ok, uint32_t val,
         cli->notif_enabled = 1;
         break;
 
+    case BM_TASK_FB_BLANK: {
+        int sent_val = cli->fb_blank_in_flight;
+        cli->fb_blank_in_flight = -1;
+        if (ok && sent_val >= 0) {
+            char msg[112];
+            cli->fb_blank_last_sent = sent_val;
+            cli->fb_blank_retries   = 0U;
+            cli->fb_blank_ack_count++;
+            bm_snprintf(msg, sizeof(msg) - 1U,
+                        "[BATTMGR] XM_PROP_FB_BLANK_STATE=%d ACK (cnt=%u)\r\n",
+                        sent_val, (unsigned)cli->fb_blank_ack_count);
+            msg[sizeof(msg) - 1U] = 0;
+            bm_log(cli, msg);
+        } else {
+            cli->fb_blank_retries++;
+            cli->fb_blank_retry_after_ms = now_ms + 5000ULL;
+            if (cli->fb_blank_retries >= 3U) {
+                cli->fb_blank_last_sent = sent_val >= 0 ? sent_val : 0;
+                bm_log(cli, "[BATTMGR] XM_PROP_FB_BLANK_STATE retries exhausted\r\n");
+            }
+        }
+        break;
+    }
+
     case BM_TASK_KEYBOARD_PLUGIN: {
         char msg[128];
         if (ok) {
@@ -3003,6 +3121,26 @@ uint32_t bm_reactor_tick(BM_CLIENT *cli, WINSHENG_BATTMGR_SNAPSHOT *snap,
         return (wait_ms < 200U) ? wait_ms : 200U;
     }
 
+#if (SOCRATES_ADSP_ONLY || SOCRATES_AUDIO)
+    /* Priority 1b: sync screen blank state (XM_PROP_FB_BLANK_STATE 0x64) so ADSP starts fg_monitor_work */
+    {
+        int want_blank = display_off ? 1 : 0;
+        if (cli->initial_snap_published &&
+            cli->fb_blank_last_sent != want_blank &&
+            cli->fb_blank_in_flight < 0 &&
+            now_ms >= cli->fb_blank_retry_after_ms) {
+            uint32_t blank_prop = cli->socrates_legacy_xm_map ? (XM_PROP_FB_BLANK_STATE - 1U) : XM_PROP_FB_BLANK_STATE;
+            cli->fb_blank_in_flight = want_blank;
+            if (bm_send_prop_req(cli, BM_TASK_FB_BLANK, BATTMGR_XM_PROPERTY_SET, blank_prop, (uint32_t)want_blank, now_ms) == 0) {
+                wait_ms = bm_min_wait(wait_ms, now_ms, cli->bm_inflight_deadline_ms);
+                return wait_ms;
+            }
+            cli->fb_blank_in_flight = -1;
+            return (wait_ms < 200U) ? wait_ms : 200U;
+        }
+    }
+#endif
+
     /* Priority 2: coalesced keyboard cover plugin state (SC8581 WPCGATE=0 / manual mode) */
     if (cli->kbd_pending) {
         if (bm_send_prop_req(cli, BM_TASK_KEYBOARD_PLUGIN, BATTMGR_XM_PROPERTY_SET,
@@ -3074,7 +3212,10 @@ uint32_t bm_reactor_tick(BM_CLIENT *cli, WINSHENG_BATTMGR_SNAPSHOT *snap,
             memset(cli->pen_raw, 0, sizeof(cli->pen_raw));
             cli->refresh_got_any   = 0;
             cli->refresh_fg_mask   = 0U;
-            cli->refresh_cap_ok    = 0;
+            cli->refresh_cap_ok         = 0;
+            cli->refresh_fg1_rsoc_ok    = 0;
+            cli->refresh_soc_decimal_ok = 0;
+            cli->refresh_fg_raw_soc_ok  = 0;
             cli->smart_chg_seen_in_cycle = 0U;
             if (now_ms >= cli->next_slow_ms || !(cli->work_snap.ValidMask & WINSHENG_BM_VALID_DESIGN_FULL)) {
                 cli->refresh_include_slow = 1;
@@ -3090,7 +3231,18 @@ uint32_t bm_reactor_tick(BM_CLIENT *cli, WINSHENG_BATTMGR_SNAPSHOT *snap,
 
     if (cli->refresh_active && cli->refresh_idx < BM_REFRESH_ITEM_COUNT) {
         const BM_REFRESH_ITEM *it = &kRefreshItems[cli->refresh_idx];
-        if (bm_send_prop_req(cli, BM_TASK_REFRESH, it->opcode, it->prop, 0U, now_ms) == 0) {
+        uint32_t wire_prop = it->prop;
+#if (SOCRATES_ADSP_ONLY || SOCRATES_AUDIO)
+        if (it->opcode == BATTMGR_XM_PROPERTY_GET && cli->socrates_legacy_xm_map) {
+            if (wire_prop == XM_PROP_FG1_RSOC ||
+                wire_prop == XM_PROP_SOC_DECIMAL ||
+                wire_prop == XM_PROP_FG_RAW_SOC ||
+                wire_prop == XM_PROP_THERMAL_TEMP) {
+                wire_prop -= 1U;
+            }
+        }
+#endif
+        if (bm_send_prop_req(cli, BM_TASK_REFRESH, it->opcode, wire_prop, 0U, now_ms) == 0) {
             wait_ms = bm_min_wait(wait_ms, now_ms, cli->bm_inflight_deadline_ms);
             return wait_ms;
         }

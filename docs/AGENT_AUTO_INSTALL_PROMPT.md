@@ -24,7 +24,7 @@
 
 ### 二、参考资料与资产位置
 - 仓库地址：`https://github.com/Huajidows/WoA-socrates`（或我本地已克隆的 `WoA-socrates` 目录）
-- 最新完整整合包：`WoA-socrates-v1.3.0-arm64.zip`（一站式包含 `Install-SocratesDrivers.ps1`、全套最新测试签名驱动 `Adreno740 v2.19.26.5 (1000-nit LHBM) + ICD JSON` / `GoodixFod v0.4.2.2 (Windows Hello 屏下指纹)` / `QcomIris v2.7.0.0` / `SM8550Perf v2.3.5.0` / `QcomAudio v2.5.2.0` / `ShengKeys v2.4.0.0` / `QcomSensors` / 原生四摄 / 5G 基带、公钥证书、`tools/Prepare-OfflineWinRM.py` / `Enable-WinRM.ps1` / `Disable-WinRM.ps1`、通用安全 `UEFI-socrates-v0.7-safe8g-windows.img` 与实验性 12G `UEFI-socrates-v0.7-12g-experimental-windows.img` 及对应双启动 FD；**不含闭源 Wi-Fi 驱动及高通/汇顶专有固件**）
+- 最新完整整合包：`WoA-socrates-v1.3.1-arm64.zip`（一站式包含 `Install-SocratesDrivers.ps1`、全套最新测试签名驱动 `Adreno740 v2.19.26.5 (1000-nit LHBM) + ICD JSON` / `GoodixFod v0.4.2.2 (Windows Hello 屏下指纹)` / `GoodixBerlinTouch v1.1.0.1 (双击亮屏与指纹区唤醒)` / `QcomAudio v2.5.4.0 + QcomPower v2.1.10.0 (ADSP 硬件电量计实时同步)` / `QcomIris v2.7.0.0` / `SM8550Perf v2.3.5.0` / `ShengKeys v2.4.0.0` / `QcomSensors` / 原生四摄 / 5G 基带、公钥证书、`tools/Prepare-OfflineWinRM.py` / `Enable-WinRM.ps1` / `Disable-WinRM.ps1`、通用安全 `UEFI-socrates-v0.7-safe8g-windows.img` 与实验性 12G `UEFI-socrates-v0.7-12g-experimental-windows.img` 及对应双启动 FD；**不含闭源 Wi-Fi 驱动及高通/汇顶专有固件**）
 - Wi-Fi 7 驱动来源（前置拉取，不随仓打包）：
   - **方案 A（推荐，WHQL 签名免测试签名即开即用）**：Qualcomm `qcwlanhmt8380` `1.0.4458.2600`（来源：[SharkyWoA/SharkyWoA-sheng Releases](https://github.com/SharkyWoA/SharkyWoA-sheng/releases) 发行包内 `dist/drivers/QcomWcn7850Wifi/`，或 [Microsoft Update Catalog](https://www.catalog.update.microsoft.com/Search.aspx?q=Qualcomm+FastConnect+7800)）
   - **方案 B（开源）**：[UniXNU/Ath12kWifi](https://github.com/UniXNU/Ath12kWifi)

@@ -201,13 +201,18 @@ extern "C" {
 #define XM_BATT_BQ2597X_BUS_VOLTAGE     0x20U
 #define XM_BATT_INPUT_SUSPEND           0x2aU /* STRICTLY READ-ONLY on SM8550: writing 1 cuts VBUS! */
 #define XM_BATT_FASTCHGMODE             0x2bU
+#define XM_PROP_SOC_DECIMAL             0x2fU /* 47 (46 on pre-OS3.0.303 socrates) */
 #define XM_BATT_QUICK_CHARGE_TYPE       0x31U
 #define XM_BATT_APDO_MAX                0x32U
 #define XM_BATT_POWER_MAX               0x33U
+#define XM_PROP_FG_RAW_SOC              0x35U /* 53 (52 on pre-OS3.0.303 socrates) */
+#define XM_PROP_THERMAL_TEMP            0x63U /* 99 (98 on pre-OS3.0.303 socrates) */
+#define XM_PROP_FB_BLANK_STATE          0x64U /* 100 (99 on pre-OS3.0.303 socrates): 0=screen ON, 1=OFF */
 #define XM_PROP_SMART_CHG               0x70U /* Xiaomi ADSP hardware-bypass charge limit (opt-in) */
 #define XM_BATT_FG1_RM                  0x8aU
 #define XM_BATT_FG1_FCC                 0x8bU
 #define XM_BATT_FG_FAST_CHARGE          0x8fU
+#define XM_PROP_FG1_RSOC                0x96U /* 150 (149 on pre-OS3.0.303 socrates) */
 #define XM_BATT_SLAVE_AUTHENTIC         0xa5U
 #define XM_BATT_FG2_RM                  0xa6U
 #define XM_BATT_FG2_FCC                 0xa7U
@@ -240,6 +245,11 @@ void bm_vdm_unpack_wire_to_be16(const uint8_t wire16[16], uint8_t be16[16]);
 uint32_t bm_compute_dual_fg_percent(uint32_t fg1_rm, uint32_t fg1_fcc,
                                     uint32_t fg2_rm, uint32_t fg2_fcc,
                                     uint32_t fallback_cap_x100, int has_fg);
+
+/* Single-cell socrates SOC selection (FG1_RSOC -> BATT_CAPACITY -> FG1_RM/FCC fallback) */
+uint32_t bm_compute_socrates_percent(uint32_t fg1_rsoc, int has_rsoc,
+                                     uint32_t cap_x100, int has_cap,
+                                     uint32_t fg1_rm, uint32_t fg1_fcc, int has_fg);
 
 uint64_t bm_ucsi_supported_ntfy(uint16_t version, uint16_t features);
 
@@ -334,6 +344,7 @@ typedef enum _BM_REQ_OWNER_TASK {
     BM_TASK_KEYBOARD_PLUGIN,
     BM_TASK_OVP_RECOVER,
     BM_TASK_SMART_CHG,
+    BM_TASK_FB_BLANK,
     BM_TASK_AUTH,
     BM_TASK_SDP_CDP_ICL,
     BM_TASK_REFRESH
@@ -385,6 +396,19 @@ typedef struct _BM_CLIENT {
     uint8_t   refresh_fg_mask;
     uint32_t  refresh_cap_x100;
     int       refresh_cap_ok;
+    uint32_t  refresh_fg1_rsoc;
+    int       refresh_fg1_rsoc_ok;
+    uint32_t  refresh_soc_decimal;
+    int       refresh_soc_decimal_ok;
+    uint32_t  refresh_fg_raw_soc;
+    int       refresh_fg_raw_soc_ok;
+    uint8_t   socrates_legacy_xm_map; /* 1 if 0x8b returns FG1_SOH (<=100), so prop IDs shift -1 */
+    int       fb_blank_last_sent;     /* -1=never sent, 0=screen ON (UNBLANK), 1=screen OFF (BLANK) */
+    int       fb_blank_in_flight;     /* -1=none, 0/1 value currently being written */
+    uint32_t  fb_blank_ack_count;
+    uint8_t   fb_blank_retries;
+    uint64_t  fb_blank_retry_after_ms;
+    uint32_t  refresh_thermal_temp;
     uint64_t  next_refresh_ms;
     uint64_t  next_slow_ms;
     uint64_t  next_diag_ms;

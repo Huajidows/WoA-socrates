@@ -18,7 +18,7 @@
    - Windows 10/11 电脑（管理员 PowerShell + 普通/管理员 `cmd`）；
    - `adb` 与 `fastboot`（Android Platform-Tools，已加入 PATH）；
    - Python 3.10+；
-   - 下载本仓库最新 **`v1.3.0`** 完整整合包 `WoA-socrates-v1.3.0-arm64.zip` 并解压至工作目录（下文记为 `D:\WoA-socrates\`）；
+   - 下载本仓库最新 **`v1.3.1`** 完整整合包 `WoA-socrates-v1.3.1-arm64.zip` 并解压至工作目录（下文记为 `D:\WoA-socrates\`）；
    - **【建议前置准备】Wi-Fi 7 驱动（FastConnect 7800 / `WCN7850`，本仓库不内置闭源驱动）**：
      为避免首次进 Windows 桌面时没有 Wi-Fi 无法联网或远程接管，**强烈建议现在就拉取并提前放入 `D:\WoA-socrates\drivers\QcomWcn7850Wifi\`**，后续离线 `dism` 注入时即可一次性打进系统，开机即有 Wi-Fi：
      - **方案 A（推荐，WHQL 签名免测试签名即开即用）**：Qualcomm `qcwlanhmt8380` `1.0.4458.2600`（微软 WHQL 签名闭源驱动）

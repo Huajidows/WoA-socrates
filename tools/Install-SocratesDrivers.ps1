@@ -31,7 +31,7 @@ if (-not (Test-Path "$Root\drivers") -and (Test-Path "$Root\..\drivers")) {
     $Root = (Resolve-Path "$Root\..").Path
 }
 
-Write-Host "=== WoA-socrates v1.3.0 Driver Installer (Redmi K60 Pro / SM8550) ===" -ForegroundColor Cyan
+Write-Host "=== WoA-socrates v1.3.1 Driver Installer (Redmi K60 Pro / SM8550) ===" -ForegroundColor Cyan
 Write-Host "Package root: $Root"
 
 $drvRoot = Join-Path $env:SystemRoot "System32\drivers"

@@ -21,6 +21,78 @@
 #include "GeniSpi.h"
 #include "SmmuBypass.h"
 #include "TouchBoard.h"
+#include "goodix_touch_ctrl.h"
+
+#ifndef STATUS_ACCESS_DENIED
+#define STATUS_ACCESS_DENIED    ((NTSTATUS)0xC0000022L)
+#endif
+#ifndef KEY_READ
+#define KEY_READ                0x00020019U
+#define KEY_WRITE               0x00020006U
+#endif
+#ifndef REG_OPTION_NON_VOLATILE
+#define REG_OPTION_NON_VOLATILE 0x00000000U
+#endif
+#ifndef REG_DWORD
+#define REG_DWORD               4U
+#endif
+#ifndef FILE_DEVICE_UNKNOWN
+#define FILE_DEVICE_UNKNOWN     0x00000022U
+#endif
+#ifndef FILE_DEVICE_SECURE_OPEN
+#define FILE_DEVICE_SECURE_OPEN 0x00000100U
+#endif
+#ifndef IO_NO_INCREMENT
+#define IO_NO_INCREMENT         0
+#endif
+
+typedef struct _GDX_LUID {
+    ULONG LowPart;
+    LONG  HighPart;
+} GDX_LUID;
+
+typedef struct _GDX_SECURITY_SUBJECT_CONTEXT {
+    PVOID ClientToken;
+    ULONG ImpersonationLevel;
+    PVOID PrimaryToken;
+    PVOID ProcessAuditId;
+} GDX_SECURITY_SUBJECT_CONTEXT;
+
+typedef struct _GDX_KEY_VALUE_PARTIAL_INFORMATION {
+    ULONG TitleIndex;
+    ULONG Type;
+    ULONG DataLength;
+    UCHAR Data[1];
+} GDX_KEY_VALUE_PARTIAL_INFORMATION;
+
+DLLIMPORT VOID     NTAPI SeCaptureSubjectContext(GDX_SECURITY_SUBJECT_CONTEXT *SubjectContext);
+DLLIMPORT VOID     NTAPI SeLockSubjectContext(GDX_SECURITY_SUBJECT_CONTEXT *SubjectContext);
+DLLIMPORT VOID     NTAPI SeUnlockSubjectContext(GDX_SECURITY_SUBJECT_CONTEXT *SubjectContext);
+DLLIMPORT VOID     NTAPI SeReleaseSubjectContext(GDX_SECURITY_SUBJECT_CONTEXT *SubjectContext);
+DLLIMPORT BOOLEAN  NTAPI SeTokenIsAdmin(PVOID Token);
+DLLIMPORT BOOLEAN  NTAPI SeSinglePrivilegeCheck(GDX_LUID PrivilegeValue, UCHAR PreviousMode);
+DLLIMPORT NTSTATUS NTAPI ZwOpenKey(PHANDLE KeyHandle, ULONG DesiredAccess, POBJECT_ATTRIBUTES ObjectAttributes);
+DLLIMPORT NTSTATUS NTAPI ZwCreateKey(PHANDLE KeyHandle, ULONG DesiredAccess, POBJECT_ATTRIBUTES ObjectAttributes, ULONG TitleIndex, PUNICODE_STRING Class, ULONG CreateOptions, PULONG Disposition);
+DLLIMPORT NTSTATUS NTAPI ZwQueryValueKey(HANDLE KeyHandle, PUNICODE_STRING ValueName, ULONG KeyValueInformationClass, PVOID KeyValueInformation, ULONG Length, PULONG ResultLength);
+DLLIMPORT NTSTATUS NTAPI ZwSetValueKey(HANDLE KeyHandle, PUNICODE_STRING ValueName, ULONG TitleIndex, ULONG Type, PVOID Data, ULONG DataSize);
+DLLIMPORT VOID     NTAPI PoSetSystemState(ULONG Flags);
+DLLIMPORT NTSTATUS NTAPI PoUnregisterPowerSettingCallback(PVOID Handle);
+
+/* GUID_CONSOLE_DISPLAY_STATE = {6fe69556-704a-47a0-8f24-c28d936fda47} */
+static const uint8_t kGdxGuidConsoleDisplayState[16] = {
+    0x56, 0x95, 0xE6, 0x6F, 0x4A, 0x70, 0xA0, 0x47,
+    0x8F, 0x24, 0xC2, 0x8D, 0x93, 0x6F, 0xDA, 0x47
+};
+
+#define GDX_GESTURE_EVENT           0x20U
+#define GDX_GESTURE_CMD             0xA6U
+#define GDX_GESTURE_DOUBLE_TAP      0xCCU
+#define GDX_GESTURE_FOD_DOWN        0x46U
+#define GDX_GESTURE_FOD_UP          0x55U
+#define GDX_GESTURE_SINGLE_TAP      0x4CU
+#define GDX_REPORT_ID_WAKE          0x04U
+#define GDX_ES_SYSTEM_REQUIRED      0x00000001UL
+#define GDX_ES_DISPLAY_REQUIRED     0x00000002UL
 
 #define GDX_LOG_PATH                L"\\??\\C:\\Users\\Public\\socrates_touch.log"
 #define GDX_DMA_BYTES               (16U * 1024U)
@@ -238,6 +310,21 @@ static const uint8_t g_GdxHidReportDesc[] = {
     0x15, 0x00, 0x26, 0xFF, 0x00,
     0x75, 0x08, 0x96, 0x00, 0x01,
     0xB1, 0x02,
+    0xC0,
+    /* Collection 2: System Control (Report ID 0x04, System Power Down 0x81 - emitted ONLY while display_off) */
+    0x05, 0x01,             /* Usage Page (Generic Desktop) */
+    0x09, 0x80,             /* Usage (System Control) */
+    0xA1, 0x01,             /* Collection (Application) */
+    0x85, GDX_REPORT_ID_WAKE,
+    0x15, 0x00,
+    0x25, 0x01,
+    0x75, 0x01,
+    0x95, 0x01,
+    0x09, 0x81,             /*   Usage (System Power Down - Modern Standby wake) */
+    0x81, 0x02,             /*   Input (Data, Var, Abs) */
+    0x75, 0x07,
+    0x95, 0x01,
+    0x81, 0x03,             /*   Input (Const) */
     0xC0
 };
 
@@ -294,7 +381,110 @@ typedef struct _GDX_DEV_EXT {
     volatile ULONG gic_heal_count;
     uint32_t       saved_gic_prio;
     uint32_t       saved_spi_gic_prio;
+    /* v1.1.0 Double-Tap & FOD-Zone Wake + sideband control */
+    EX_RUNDOWN_REF rundown;
+    PVOID          disp_reg;
+    volatile LONG  display_off;
+    volatile LONG  gesture_active;
+    volatile LONG  enter_gesture_pending;
+    volatile LONG  exit_gesture_pending;
+    volatile LONG  double_tap_wake;
+    volatile LONG  fod_zone_wake;
+    volatile LONG  last_gesture_cmd_ok;
+    volatile ULONG double_tap_wake_count;
+    volatile ULONG fod_wake_count;
+    volatile ULONG last_gesture_code;
+    volatile ULONG gesture_cmd_fail_count;
+    volatile ULONG applied_generation;
+    uint64_t       last_wake_ms;
 } GDX_DEV_EXT;
+
+static KSPIN_LOCK        g_GdxGlobalLock;
+static GDX_DEV_EXT      *g_GdxActiveExt = NULL;
+static PDEVICE_OBJECT    g_GdxCtrlDev = NULL;
+static UNICODE_STRING    g_GdxCtrlSymLink;
+static BOOLEAN           g_GdxCtrlSymLinked = FALSE;
+static PDRIVER_DISPATCH  g_GdxHidCreate = NULL;
+static PDRIVER_DISPATCH  g_GdxHidClose = NULL;
+static PDRIVER_DISPATCH  g_GdxHidCleanup = NULL;
+static PDRIVER_DISPATCH  g_GdxHidDevCtrl = NULL;
+static PDRIVER_UNLOAD    g_GdxHidUnload = NULL;
+
+static uint64_t gdx_now_ms(void) {
+    LARGE_INTEGER freq = { 0 };
+    LARGE_INTEGER ctr = KeQueryPerformanceCounter(&freq);
+    if (freq.QuadPart <= 0) return 0ULL;
+    return ((uint64_t)ctr.QuadPart * 1000ULL) / (uint64_t)freq.QuadPart;
+}
+
+static BOOLEAN gdx_caller_is_admin_or_system(PIRP Irp) {
+    if (Irp && Irp->RequestorMode == 0 /* KernelMode */) return TRUE;
+    GDX_SECURITY_SUBJECT_CONTEXT sc;
+    for (size_t i = 0; i < sizeof(sc); ++i) ((uint8_t *)&sc)[i] = 0;
+    SeCaptureSubjectContext(&sc);
+    SeLockSubjectContext(&sc);
+    PVOID tok = sc.ClientToken ? sc.ClientToken : sc.PrimaryToken;
+    BOOLEAN ok = tok ? SeTokenIsAdmin(tok) : FALSE;
+    SeUnlockSubjectContext(&sc);
+    SeReleaseSubjectContext(&sc);
+    if (!ok) {
+        GDX_LUID tcb = { 7U /* SE_TCB_PRIVILEGE */, 0 };
+        ok = SeSinglePrivilegeCheck(tcb, 1 /* UserMode */);
+    }
+    return ok;
+}
+
+static BOOLEAN gdx_reg_read_dword(HANDLE hk, const WCHAR *name, uint32_t *outVal) {
+    UNICODE_STRING vn;
+    RtlInitUnicodeString(&vn, name);
+    uint8_t buf[32];
+    ULONG resLen = 0U;
+    NTSTATUS st = ZwQueryValueKey(hk, &vn, 2U /* KeyValuePartialInformation */, buf, sizeof(buf), &resLen);
+    if (!NT_SUCCESS(st)) return FALSE;
+    GDX_KEY_VALUE_PARTIAL_INFORMATION *info = (GDX_KEY_VALUE_PARTIAL_INFORMATION *)buf;
+    if (info->Type != REG_DWORD || info->DataLength < sizeof(uint32_t)) return FALSE;
+    uint32_t v = 0U;
+    for (unsigned i = 0; i < 4U; ++i) v |= ((uint32_t)info->Data[i] << (i * 8U));
+    *outVal = v;
+    return TRUE;
+}
+
+static void gdx_load_wake_config_from_registry(GDX_DEV_EXT *ext) {
+    UNICODE_STRING kp;
+    RtlInitUnicodeString(&kp, GOODIX_TOUCH_REG_PARAMS_PATH);
+    OBJECT_ATTRIBUTES oa;
+    InitializeObjectAttributes(&oa, &kp, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    HANDLE hk = NULL;
+    uint32_t dt = 0U, fod = 0U;
+    if (NT_SUCCESS(ZwOpenKey(&hk, KEY_READ, &oa)) && hk) {
+        uint32_t v = 0U;
+        if (gdx_reg_read_dword(hk, L"DoubleTapWake", &v) && v <= 1U) dt = v;
+        if (gdx_reg_read_dword(hk, L"FodZoneWake", &v) && v <= 1U) fod = v;
+        ZwClose(hk);
+    }
+    __atomic_store_n(&ext->double_tap_wake, (LONG)dt, __ATOMIC_RELEASE);
+    __atomic_store_n(&ext->fod_zone_wake, (LONG)fod, __ATOMIC_RELEASE);
+}
+
+static NTSTATUS gdx_persist_wake_config(uint32_t dt, uint32_t fod) {
+    UNICODE_STRING kp;
+    RtlInitUnicodeString(&kp, GOODIX_TOUCH_REG_PARAMS_PATH);
+    OBJECT_ATTRIBUTES oa;
+    InitializeObjectAttributes(&oa, &kp, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    HANDLE hk = NULL;
+    ULONG disp = 0U;
+    NTSTATUS st = ZwCreateKey(&hk, KEY_WRITE, &oa, 0U, NULL, REG_OPTION_NON_VOLATILE, &disp);
+    if (!NT_SUCCESS(st) || !hk) return st;
+    UNICODE_STRING nDt, nFod;
+    RtlInitUnicodeString(&nDt, L"DoubleTapWake");
+    RtlInitUnicodeString(&nFod, L"FodZoneWake");
+    st = ZwSetValueKey(hk, &nDt, 0U, REG_DWORD, &dt, sizeof(dt));
+    if (NT_SUCCESS(st)) {
+        st = ZwSetValueKey(hk, &nFod, 0U, REG_DWORD, &fod, sizeof(fod));
+    }
+    ZwClose(hk);
+    return st;
+}
 
 static GDX_DEV_EXT *get_ext(PDEVICE_OBJECT Dev) {
     HID_DEVICE_EXTENSION *h = (HID_DEVICE_EXTENSION *)Dev->DeviceExtension;
@@ -757,6 +947,62 @@ static BOOLEAN gdx_send_cmd(GDX_DEV_EXT *ext, uint8_t cmd_id, uint8_t data0) {
     return FALSE;
 }
 
+static BOOLEAN gdx_send_cmd2(GDX_DEV_EXT *ext, uint8_t cmd_id, uint8_t data0, uint8_t data1) {
+    if (!ext->cmd_addr) return FALSE;
+    uint8_t tx[16];
+    uint8_t rx[16];
+    for (int i = 0; i < 16; ++i) tx[i] = 0U;
+    tx[2] = 0x06U; /* len = 6 (len + cmd + data0 + data1 + csum16) */
+    tx[3] = cmd_id;
+    tx[4] = data0;
+    tx[5] = data1;
+    uint16_t csum = (uint16_t)(tx[2] + tx[3] + tx[4] + tx[5]);
+    tx[6] = (uint8_t)(csum & 0xFFU);
+    tx[7] = (uint8_t)((csum >> 8) & 0xFFU);
+
+    uint8_t last_ack = 0U;
+    for (int retry = 0; retry < 6; ++retry) {
+        if (gdx_spi_write(ext, ext->cmd_addr, tx, 16U) != 0) {
+            ws_sleep_ms(2U);
+            continue;
+        }
+        for (int poll = 0; poll < 8; ++poll) {
+            ws_sleep_ms(2U);
+            for (int k = 0; k < 16; ++k) rx[k] = 0U;
+            if (gdx_spi_read(ext, ext->cmd_addr, rx, 16U) != 0) continue;
+            last_ack = rx[1];
+            if (last_ack == 0x80U) {
+                char line[128]; size_t pos = 0;
+                ws_append_str(line, sizeof(line), &pos, "cmd2 0x");
+                ws_append_u64(line, sizeof(line), &pos, cmd_id, 1);
+                ws_append_str(line, sizeof(line), &pos, "(0x");
+                ws_append_u64(line, sizeof(line), &pos, data0, 1);
+                ws_append_str(line, sizeof(line), &pos, ",0x");
+                ws_append_u64(line, sizeof(line), &pos, data1, 1);
+                ws_append_str(line, sizeof(line), &pos, ") OK ack=0x80\r\n");
+                ws_log_write(GDX_LOG_PATH, line);
+                return TRUE;
+            }
+            if (last_ack == 0x03U) {
+                ws_sleep_ms(10U);
+                break;
+            }
+        }
+    }
+    char line[128]; size_t pos = 0;
+    ws_append_str(line, sizeof(line), &pos, "cmd2 0x");
+    ws_append_u64(line, sizeof(line), &pos, cmd_id, 1);
+    ws_append_str(line, sizeof(line), &pos, "(0x");
+    ws_append_u64(line, sizeof(line), &pos, data0, 1);
+    ws_append_str(line, sizeof(line), &pos, ",0x");
+    ws_append_u64(line, sizeof(line), &pos, data1, 1);
+    ws_append_str(line, sizeof(line), &pos, ") FAIL last_ack=0x");
+    ws_append_u64(line, sizeof(line), &pos, last_ack, 1);
+    ws_append_str(line, sizeof(line), &pos, "\r\n");
+    ws_log_write(GDX_LOG_PATH, line);
+    return FALSE;
+}
+
 static void gdx_enable_coord_mode(GDX_DEV_EXT *ext) {
     /* Exact inverse of goodix_htc_enable(1): disable THP raw frames (0x90, 0x00), enable coord mode (0x91, 0x81) */
     (void)gdx_send_cmd(ext, 0x90U, 0x00U);
@@ -831,6 +1077,56 @@ static BOOLEAN gdx_probe_ic(GDX_DEV_EXT *ext) {
 }
 
 /* ---- HID Report Emission ---- */
+static BOOLEAN gdx_submit_raw_report(GDX_DEV_EXT *ext, const uint8_t *pkt, size_t len) {
+    PIRP irp = hid_take_read(&ext->read, FALSE);
+    if (!irp) return FALSE;
+    PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(irp);
+    ULONG out_len = sl->Parameters.DeviceIoControl.OutputBufferLength;
+    if (irp->UserBuffer && out_len >= len) {
+        uint8_t *dst = (uint8_t *)irp->UserBuffer;
+        for (size_t i = 0; i < len; ++i) dst[i] = pkt[i];
+        hid_complete_irp(irp, STATUS_SUCCESS, len);
+        return TRUE;
+    }
+    hid_complete_irp(irp, STATUS_BUFFER_TOO_SMALL, 0);
+    return FALSE;
+}
+
+static void gdx_emit_system_wake(GDX_DEV_EXT *ext, uint8_t gesture_code) {
+    /* Strictly emit System Power Down (0x81) ONLY while display is OFF to wake Modern Standby */
+    if (!__atomic_load_n(&ext->display_off, __ATOMIC_ACQUIRE) &&
+        !__atomic_load_n(&ext->in_d3, __ATOMIC_ACQUIRE)) {
+        return;
+    }
+    uint64_t now = gdx_now_ms();
+    if (ext->last_wake_ms != 0ULL && now >= ext->last_wake_ms && (now - ext->last_wake_ms) < 1500ULL) {
+        return;
+    }
+    ext->last_wake_ms = now;
+    if (gesture_code == GDX_GESTURE_DOUBLE_TAP) {
+        __atomic_fetch_add(&ext->double_tap_wake_count, 1U, __ATOMIC_RELAXED);
+    } else if (gesture_code == GDX_GESTURE_FOD_DOWN) {
+        __atomic_fetch_add(&ext->fod_wake_count, 1U, __ATOMIC_RELAXED);
+    }
+    uint8_t press[2] = { GDX_REPORT_ID_WAKE, 0x01U };
+    uint8_t rel[2]   = { GDX_REPORT_ID_WAKE, 0x00U };
+    BOOLEAN hid_ok = gdx_submit_raw_report(ext, press, sizeof(press));
+    if (hid_ok) {
+        ws_sleep_ms(30U);
+        (void)gdx_submit_raw_report(ext, rel, sizeof(rel));
+    }
+    PoSetSystemState(GDX_ES_SYSTEM_REQUIRED | GDX_ES_DISPLAY_REQUIRED);
+    {
+        char line[128]; size_t pos = 0;
+        ws_append_str(line, sizeof(line), &pos, "Wake emitted gesture=0x");
+        ws_append_u64(line, sizeof(line), &pos, gesture_code, 1);
+        ws_append_str(line, sizeof(line), &pos, " hid=");
+        ws_append_u64(line, sizeof(line), &pos, hid_ok ? 1U : 0U, 0);
+        ws_append_str(line, sizeof(line), &pos, "\r\n");
+        ws_log_write(GDX_LOG_PATH, line);
+    }
+}
+
 static void gdx_submit_hid_report(GDX_DEV_EXT *ext, const GDX_HID_TOUCH_REPORT *rep) {
     PIRP irp = hid_take_read(&ext->read, FALSE);
     if (!irp) return;
@@ -988,6 +1284,79 @@ static void gdx_process_event(GDX_DEV_EXT *ext) {
     (void)gdx_spi_write(ext, ext->touch_data_addr, &zero, 1U);
 }
 
+static void gdx_enter_gesture_mode(GDX_DEV_EXT *ext) {
+    if (__atomic_load_n(&ext->gesture_active, __ATOMIC_ACQUIRE)) return;
+    BOOLEAN dt  = (__atomic_load_n(&ext->double_tap_wake, __ATOMIC_ACQUIRE) != 0);
+    BOOLEAN fod = (__atomic_load_n(&ext->fod_zone_wake, __ATOMIC_ACQUIRE) != 0);
+    if (!dt && !fod) return;
+
+    gdx_release_all_contacts(ext);
+    /* Xiaomi SM8550 GT9916 brl_gesture(): cmd 0xA6, len 6, data0=(dt?0x00:0x80), data1=0x10 */
+    uint8_t d0 = dt ? 0x00U : 0x80U;
+    uint8_t d1 = 0x10U;
+    BOOLEAN ok = gdx_send_cmd2(ext, GDX_GESTURE_CMD, d0, d1);
+    uint8_t z = 0U;
+    (void)gdx_spi_write(ext, ext->touch_data_addr, &z, 1U);
+    __atomic_store_n(&ext->last_gesture_cmd_ok, ok ? 1 : 0, __ATOMIC_RELEASE);
+    if (ok) {
+        __atomic_store_n(&ext->gesture_active, 1, __ATOMIC_RELEASE);
+        if (ext->tlmm_va && ext->irq_obj) {
+            (void)sm8550_tlmm_mask_stray_irqs(ext->tlmm_va, NULL, NULL);
+            sm8550_gpio_intr_arm(ext->tlmm_va, GDX_GPIO_IRQ, 2U, TRUE);
+        }
+    } else {
+        __atomic_fetch_add(&ext->gesture_cmd_fail_count, 1U, __ATOMIC_RELAXED);
+    }
+}
+
+static void gdx_exit_gesture_mode(GDX_DEV_EXT *ext) {
+    if (!__atomic_exchange_n(&ext->gesture_active, 0, __ATOMIC_ACQ_REL)) return;
+    /* Xiaomi GT9916 brl_resume(): HW reset + 110 ms + coord mode */
+    gdx_hw_reset(ext);
+    ws_sleep_ms(110U);
+    gdx_enable_coord_mode(ext);
+    if (ext->tlmm_va && ext->irq_obj) {
+        (void)sm8550_tlmm_mask_stray_irqs(ext->tlmm_va, NULL, NULL);
+        sm8550_gpio_intr_arm(ext->tlmm_va, GDX_GPIO_IRQ, 2U, TRUE);
+    }
+    ws_log_write(GDX_LOG_PATH, "Exited gesture mode -> coord mode restored\r\n");
+}
+
+static void gdx_process_gesture_event(GDX_DEV_EXT *ext) {
+    uint8_t ev[20];
+    for (int i = 0; i < 20; ++i) ev[i] = 0U;
+    if (gdx_spi_read(ext, ext->touch_data_addr, ev, 18U) != 0) return;
+
+    uint8_t status = ev[0];
+    uint8_t gtype  = ev[4];
+    uint8_t z = 0U;
+    (void)gdx_spi_write(ext, ext->touch_data_addr, &z, 1U);
+
+    if (status == 0U) return;
+    if (!gdx_checksum_valid(ev, GDX_HEADER_SIZE)) {
+        __atomic_fetch_add(&ext->csum_err_count, 1U, __ATOMIC_RELAXED);
+        return;
+    }
+    if (status & GDX_GESTURE_EVENT) {
+        __atomic_store_n(&ext->last_gesture_code, (ULONG)gtype, __ATOMIC_RELEASE);
+        {
+            char line[128]; size_t pos = 0;
+            ws_append_str(line, sizeof(line), &pos, "Gesture IRQ status=0x");
+            ws_append_u64(line, sizeof(line), &pos, status, 1);
+            ws_append_str(line, sizeof(line), &pos, " type=0x");
+            ws_append_u64(line, sizeof(line), &pos, gtype, 1);
+            ws_append_str(line, sizeof(line), &pos, "\r\n");
+            ws_log_write(GDX_LOG_PATH, line);
+        }
+        BOOLEAN dt  = (__atomic_load_n(&ext->double_tap_wake, __ATOMIC_ACQUIRE) != 0);
+        BOOLEAN fod = (__atomic_load_n(&ext->fod_zone_wake, __ATOMIC_ACQUIRE) != 0);
+        if ((gtype == GDX_GESTURE_DOUBLE_TAP && dt) ||
+            (gtype == GDX_GESTURE_FOD_DOWN && fod)) {
+            gdx_emit_system_wake(ext, gtype);
+        }
+    }
+}
+
 /* ---- Threads & Interrupts ---- */
 static VOID NTAPI GdxInputThread(PVOID Context) {
     GDX_DEV_EXT *ext = (GDX_DEV_EXT *)Context;
@@ -997,7 +1366,26 @@ static VOID NTAPI GdxInputThread(PVOID Context) {
         if (__atomic_exchange_n(&ext->release_pending, 0, __ATOMIC_ACQ_REL)) {
             gdx_release_all_contacts(ext);
         }
-        if (__atomic_load_n(&ext->in_d3, __ATOMIC_ACQUIRE)) continue;
+        if (__atomic_exchange_n(&ext->exit_gesture_pending, 0, __ATOMIC_ACQ_REL)) {
+            gdx_exit_gesture_mode(ext);
+        }
+        if (__atomic_exchange_n(&ext->enter_gesture_pending, 0, __ATOMIC_ACQ_REL)) {
+            if (__atomic_load_n(&ext->display_off, __ATOMIC_ACQUIRE) ||
+                __atomic_load_n(&ext->in_d3, __ATOMIC_ACQUIRE)) {
+                gdx_enter_gesture_mode(ext);
+            }
+        }
+        if (__atomic_load_n(&ext->gesture_active, __ATOMIC_ACQUIRE)) {
+            for (int burst = 0; burst < 4; ++burst) {
+                if (__atomic_load_n(&ext->stopping, __ATOMIC_ACQUIRE)) break;
+                if (!__atomic_load_n(&ext->gesture_active, __ATOMIC_ACQUIRE)) break;
+                gdx_process_gesture_event(ext);
+                if (!ext->tlmm_va || sm8550_gpio_read(ext->tlmm_va, GDX_GPIO_IRQ)) break;
+            }
+            continue;
+        }
+        if (__atomic_load_n(&ext->in_d3, __ATOMIC_ACQUIRE) ||
+            __atomic_load_n(&ext->display_off, __ATOMIC_ACQUIRE)) continue;
 
         /* Drain frame (and any back-to-back frame while IRQ pin stays LOW) */
         for (int burst = 0; burst < 4; ++burst) {
@@ -1080,7 +1468,7 @@ static BOOLEAN GdxIsr(PKINTERRUPT Interrupt, PVOID ServiceContext) {
     }
     sm8550_gpio_intr_clear(ext->tlmm_va, GDX_GPIO_IRQ);
     __atomic_fetch_add(&ext->irq_count, 1U, __ATOMIC_RELAXED);
-    if (__atomic_load_n(&ext->in_d3, __ATOMIC_ACQUIRE)) return TRUE;
+    if (__atomic_load_n(&ext->in_d3, __ATOMIC_ACQUIRE) && !__atomic_load_n(&ext->gesture_active, __ATOMIC_ACQUIRE)) return TRUE;
     KeInsertQueueDpc(&ext->irq_dpc, NULL, NULL);
     return TRUE;
 }
@@ -1152,6 +1540,29 @@ typedef struct __attribute__((packed)) _GDX_CM_RES_LIST {
     uint32_t Count;
     GDX_CM_FULL_DESC List[1];
 } GDX_CM_RES_LIST;
+
+static NTSTATUS NTAPI GdxDisplayStateCb(const void *SettingGuid, PVOID Value, ULONG ValueLength, PVOID Context) {
+    (void)SettingGuid;
+    GDX_DEV_EXT *ext = (GDX_DEV_EXT *)Context;
+    if (!ext || !Value || ValueLength < sizeof(ULONG)) return STATUS_SUCCESS;
+    ULONG state = *(const ULONG *)Value;
+    if (state == 0U) {
+        __atomic_store_n(&ext->display_off, 1, __ATOMIC_RELEASE);
+        __atomic_store_n(&ext->release_pending, 1, __ATOMIC_RELEASE);
+        if (__atomic_load_n(&ext->double_tap_wake, __ATOMIC_ACQUIRE) ||
+            __atomic_load_n(&ext->fod_zone_wake, __ATOMIC_ACQUIRE)) {
+            __atomic_store_n(&ext->enter_gesture_pending, 1, __ATOMIC_RELEASE);
+            if (ext->input_thread) KeSetEvent(&ext->input_ev, IO_NO_INCREMENT, FALSE);
+        }
+    } else {
+        __atomic_store_n(&ext->display_off, 0, __ATOMIC_RELEASE);
+        if (__atomic_load_n(&ext->gesture_active, __ATOMIC_ACQUIRE)) {
+            __atomic_store_n(&ext->exit_gesture_pending, 1, __ATOMIC_RELEASE);
+            if (ext->input_thread) KeSetEvent(&ext->input_ev, IO_NO_INCREMENT, FALSE);
+        }
+    }
+    return STATUS_SUCCESS;
+}
 
 static NTSTATUS GdxStart(PDEVICE_OBJECT Dev, PDEVICE_OBJECT Pdo, GDX_DEV_EXT *ext, const GDX_CM_RES_LIST *trans) {
     ws_log_write(GDX_LOG_PATH, "=== GoodixBerlinTouch v1.0.0 Start (Redmi K60 Pro GT9916 SPI) ===\r\n");
@@ -1305,11 +1716,30 @@ static NTSTATUS GdxStart(PDEVICE_OBJECT Dev, PDEVICE_OBJECT Pdo, GDX_DEV_EXT *ex
         ZwClose(wth);
     }
 
-    ws_log_write(GDX_LOG_PATH, "GdxStart: READY (falling-edge IRQ armed on GPIO 25)\r\n");
+    gdx_load_wake_config_from_registry(ext);
+    ExInitializeRundownProtection(&ext->rundown);
+    {
+        KIRQL girql = KeAcquireSpinLockRaiseToDpc(&g_GdxGlobalLock);
+        g_GdxActiveExt = ext;
+        KeReleaseSpinLock(&g_GdxGlobalLock, girql);
+    }
+    (void)PoRegisterPowerSettingCallback(Dev, kGdxGuidConsoleDisplayState, GdxDisplayStateCb, ext, &ext->disp_reg);
+
+    ws_log_write(GDX_LOG_PATH, "GdxStart: READY v1.1.0 (falling-edge IRQ + gesture wake ctrl)\r\n");
     return STATUS_SUCCESS;
 }
 
 static VOID GdxStop(GDX_DEV_EXT *ext) {
+    {
+        KIRQL girql = KeAcquireSpinLockRaiseToDpc(&g_GdxGlobalLock);
+        if (g_GdxActiveExt == ext) g_GdxActiveExt = NULL;
+        KeReleaseSpinLock(&g_GdxGlobalLock, girql);
+    }
+    if (ext->disp_reg) {
+        (void)PoUnregisterPowerSettingCallback(ext->disp_reg);
+        ext->disp_reg = NULL;
+    }
+    ExWaitForRundownProtectionRelease(&ext->rundown);
     __atomic_store_n(&ext->stopping, 1, __ATOMIC_RELEASE);
     if (ext->wd_thread) {
         KeSetEvent(&ext->stop_ev, 0, FALSE);
@@ -1356,6 +1786,10 @@ static VOID GdxStop(GDX_DEV_EXT *ext) {
 }
 
 static NTSTATUS GdxPnp(PDEVICE_OBJECT Dev, PIRP Irp) {
+    if (Dev == g_GdxCtrlDev) {
+        hid_complete_irp(Irp, STATUS_SUCCESS, 0U);
+        return STATUS_SUCCESS;
+    }
     GDX_DEV_EXT *ext = get_ext(Dev);
     HID_DEVICE_EXTENSION *h = (HID_DEVICE_EXTENSION *)Dev->DeviceExtension;
     UCHAR minor = IoGetCurrentIrpStackLocation(Irp)->MinorFunction;
@@ -1379,18 +1813,33 @@ static NTSTATUS GdxPnp(PDEVICE_OBJECT Dev, PIRP Irp) {
 }
 
 static NTSTATUS GdxPower(PDEVICE_OBJECT Dev, PIRP Irp) {
+    if (Dev == g_GdxCtrlDev) {
+        PoStartNextPowerIrp(Irp);
+        hid_complete_irp(Irp, STATUS_SUCCESS, 0U);
+        return STATUS_SUCCESS;
+    }
     HID_DEVICE_EXTENSION *h = (HID_DEVICE_EXTENSION *)Dev->DeviceExtension;
     GDX_DEV_EXT *ext = get_ext(Dev);
     PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(Irp);
     if (sl->MinorFunction == IRP_MN_SET_POWER && sl->Parameters.Power.Type == DevicePowerState) {
         if (sl->Parameters.Power.State != PowerDeviceD0) {
+            BOOLEAN want_wake = (__atomic_load_n(&ext->double_tap_wake, __ATOMIC_ACQUIRE) != 0) ||
+                                (__atomic_load_n(&ext->fod_zone_wake, __ATOMIC_ACQUIRE) != 0);
             __atomic_store_n(&ext->in_d3, 1, __ATOMIC_RELEASE);
             __atomic_store_n(&ext->release_pending, 1, __ATOMIC_RELEASE);
-            if (ext->tlmm_va) sm8550_gpio_intr_arm(ext->tlmm_va, GDX_GPIO_IRQ, 2U, FALSE);
-            if (ext->irq_obj) KeInsertQueueDpc(&ext->irq_dpc, NULL, NULL);
+            if (want_wake) {
+                __atomic_store_n(&ext->enter_gesture_pending, 1, __ATOMIC_RELEASE);
+                if (ext->input_thread) KeSetEvent(&ext->input_ev, IO_NO_INCREMENT, FALSE);
+            } else {
+                if (ext->tlmm_va) sm8550_gpio_intr_arm(ext->tlmm_va, GDX_GPIO_IRQ, 2U, FALSE);
+                if (ext->irq_obj) KeInsertQueueDpc(&ext->irq_dpc, NULL, NULL);
+            }
         } else {
             __atomic_store_n(&ext->in_d3, 0, __ATOMIC_RELEASE);
-            if (ext->tlmm_va && ext->irq_obj) {
+            if (__atomic_load_n(&ext->gesture_active, __ATOMIC_ACQUIRE)) {
+                __atomic_store_n(&ext->exit_gesture_pending, 1, __ATOMIC_RELEASE);
+                if (ext->input_thread) KeSetEvent(&ext->input_ev, IO_NO_INCREMENT, FALSE);
+            } else if (ext->tlmm_va && ext->irq_obj) {
                 (void)sm8550_tlmm_mask_stray_irqs(ext->tlmm_va, NULL, NULL);
                 sm8550_gpio_intr_arm(ext->tlmm_va, GDX_GPIO_IRQ, 2U, TRUE);
                 if (!sm8550_gpio_read(ext->tlmm_va, GDX_GPIO_IRQ)) {
@@ -1412,15 +1861,157 @@ static NTSTATUS GdxAddDevice(PDRIVER_OBJECT DriverObject, PDEVICE_OBJECT Fdo) {
     return STATUS_SUCCESS;
 }
 
+static void gdx_fill_status(GDX_DEV_EXT *ext, GOODIX_TOUCH_STATUS *out) {
+    for (size_t i = 0; i < sizeof(*out); ++i) ((uint8_t *)out)[i] = 0;
+    out->Version = GOODIX_TOUCH_ABI_VERSION;
+    out->Size = (uint32_t)sizeof(GOODIX_TOUCH_STATUS);
+    out->Capabilities = GOODIX_TOUCH_CAP_DOUBLE_TAP | GOODIX_TOUCH_CAP_FOD_ZONE | GOODIX_TOUCH_CAP_HID_WAKE;
+    uint32_t af = 0U;
+    if (__atomic_load_n(&ext->display_off, __ATOMIC_ACQUIRE))        af |= GOODIX_TOUCH_ACT_DISPLAY_OFF;
+    if (__atomic_load_n(&ext->in_d3, __ATOMIC_ACQUIRE))              af |= GOODIX_TOUCH_ACT_IN_D3;
+    if (__atomic_load_n(&ext->gesture_active, __ATOMIC_ACQUIRE))     af |= GOODIX_TOUCH_ACT_GESTURE_MODE;
+    if (__atomic_load_n(&ext->last_gesture_cmd_ok, __ATOMIC_ACQUIRE))af |= GOODIX_TOUCH_ACT_LAST_CMD_OK;
+    out->ActiveFlags = af;
+    out->DoubleTapWake = (uint32_t)__atomic_load_n(&ext->double_tap_wake, __ATOMIC_ACQUIRE);
+    out->FodZoneWake   = (uint32_t)__atomic_load_n(&ext->fod_zone_wake, __ATOMIC_ACQUIRE);
+    out->DoubleTapWakeCount  = __atomic_load_n(&ext->double_tap_wake_count, __ATOMIC_RELAXED);
+    out->FodWakeCount        = __atomic_load_n(&ext->fod_wake_count, __ATOMIC_RELAXED);
+    out->LastGestureCode     = __atomic_load_n(&ext->last_gesture_code, __ATOMIC_RELAXED);
+    out->GestureCmdFailCount = __atomic_load_n(&ext->gesture_cmd_fail_count, __ATOMIC_RELAXED);
+    out->AppliedGeneration   = __atomic_load_n(&ext->applied_generation, __ATOMIC_RELAXED);
+}
+
+static NTSTATUS GdxCtrlDispatch(PDEVICE_OBJECT Dev, PIRP Irp) {
+    (void)Dev;
+    PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(Irp);
+    if (sl->MajorFunction == IRP_MJ_CREATE ||
+        sl->MajorFunction == IRP_MJ_CLOSE ||
+        sl->MajorFunction == 0x12U /* IRP_MJ_CLEANUP */) {
+        hid_complete_irp(Irp, STATUS_SUCCESS, 0U);
+        return STATUS_SUCCESS;
+    }
+
+    KIRQL girql = KeAcquireSpinLockRaiseToDpc(&g_GdxGlobalLock);
+    GDX_DEV_EXT *ext = g_GdxActiveExt;
+    if (!ext || !ExAcquireRundownProtection(&ext->rundown)) {
+        KeReleaseSpinLock(&g_GdxGlobalLock, girql);
+        hid_complete_irp(Irp, STATUS_DEVICE_NOT_READY, 0U);
+        return STATUS_DEVICE_NOT_READY;
+    }
+    KeReleaseSpinLock(&g_GdxGlobalLock, girql);
+
+    NTSTATUS st = STATUS_SUCCESS;
+    ULONG_PTR info = 0U;
+    ULONG code = sl->Parameters.DeviceIoControl.IoControlCode;
+    ULONG inLen = sl->Parameters.DeviceIoControl.InputBufferLength;
+    ULONG outLen = sl->Parameters.DeviceIoControl.OutputBufferLength;
+    PVOID sbuf = Irp->AssociatedIrp.SystemBuffer;
+
+    if (code == IOCTL_GOODIX_TOUCH_GET_STATUS) {
+        if (!sbuf || outLen < sizeof(GOODIX_TOUCH_STATUS)) {
+            st = STATUS_BUFFER_TOO_SMALL;
+        } else {
+            gdx_fill_status(ext, (GOODIX_TOUCH_STATUS *)sbuf);
+            info = sizeof(GOODIX_TOUCH_STATUS);
+        }
+    } else if (code == IOCTL_GOODIX_TOUCH_GET_CONFIG) {
+        if (!sbuf || outLen < sizeof(GOODIX_TOUCH_WAKE_CONFIG)) {
+            st = STATUS_BUFFER_TOO_SMALL;
+        } else {
+            GOODIX_TOUCH_WAKE_CONFIG *cfg = (GOODIX_TOUCH_WAKE_CONFIG *)sbuf;
+            cfg->Version = GOODIX_TOUCH_ABI_VERSION;
+            cfg->Size = (uint32_t)sizeof(GOODIX_TOUCH_WAKE_CONFIG);
+            cfg->DoubleTapWake = (uint32_t)__atomic_load_n(&ext->double_tap_wake, __ATOMIC_ACQUIRE);
+            cfg->FodZoneWake   = (uint32_t)__atomic_load_n(&ext->fod_zone_wake, __ATOMIC_ACQUIRE);
+            cfg->Flags = 0U;
+            cfg->Reserved = 0U;
+            info = sizeof(GOODIX_TOUCH_WAKE_CONFIG);
+        }
+    } else if (code == IOCTL_GOODIX_TOUCH_SET_CONFIG) {
+        if (!gdx_caller_is_admin_or_system(Irp)) {
+            st = STATUS_ACCESS_DENIED;
+        } else if (!sbuf || inLen < sizeof(GOODIX_TOUCH_WAKE_CONFIG)) {
+            st = STATUS_BUFFER_TOO_SMALL;
+        } else {
+            GOODIX_TOUCH_WAKE_CONFIG inCfg = *(const GOODIX_TOUCH_WAKE_CONFIG *)sbuf;
+            if (inCfg.Version != GOODIX_TOUCH_ABI_VERSION ||
+                inCfg.Size != sizeof(GOODIX_TOUCH_WAKE_CONFIG) ||
+                inCfg.DoubleTapWake > 1U || inCfg.FodZoneWake > 1U ||
+                (inCfg.Flags & ~GOODIX_TOUCH_CFG_PERSIST) != 0U ||
+                inCfg.Reserved != 0U) {
+                st = STATUS_INVALID_PARAMETER;
+            } else {
+                if (inCfg.Flags & GOODIX_TOUCH_CFG_PERSIST) {
+                    st = gdx_persist_wake_config(inCfg.DoubleTapWake, inCfg.FodZoneWake);
+                }
+                if (NT_SUCCESS(st)) {
+                    __atomic_store_n(&ext->double_tap_wake, (LONG)inCfg.DoubleTapWake, __ATOMIC_RELEASE);
+                    __atomic_store_n(&ext->fod_zone_wake, (LONG)inCfg.FodZoneWake, __ATOMIC_RELEASE);
+                    __atomic_fetch_add(&ext->applied_generation, 1U, __ATOMIC_RELAXED);
+                    if (outLen >= sizeof(GOODIX_TOUCH_STATUS)) {
+                        gdx_fill_status(ext, (GOODIX_TOUCH_STATUS *)sbuf);
+                        info = sizeof(GOODIX_TOUCH_STATUS);
+                    }
+                }
+            }
+        }
+    } else {
+        st = STATUS_INVALID_DEVICE_REQUEST;
+    }
+
+    ExReleaseRundownProtection(&ext->rundown);
+    hid_complete_irp(Irp, st, info);
+    return st;
+}
+
+static NTSTATUS GdxCreateHook(PDEVICE_OBJECT Dev, PIRP Irp) {
+    if (Dev == g_GdxCtrlDev) return GdxCtrlDispatch(Dev, Irp);
+    return g_GdxHidCreate ? g_GdxHidCreate(Dev, Irp) : STATUS_INVALID_DEVICE_REQUEST;
+}
+
+static NTSTATUS GdxCloseHook(PDEVICE_OBJECT Dev, PIRP Irp) {
+    if (Dev == g_GdxCtrlDev) return GdxCtrlDispatch(Dev, Irp);
+    return g_GdxHidClose ? g_GdxHidClose(Dev, Irp) : STATUS_INVALID_DEVICE_REQUEST;
+}
+
+static NTSTATUS GdxCleanupHook(PDEVICE_OBJECT Dev, PIRP Irp) {
+    if (Dev == g_GdxCtrlDev) return GdxCtrlDispatch(Dev, Irp);
+    return g_GdxHidCleanup ? g_GdxHidCleanup(Dev, Irp) : STATUS_INVALID_DEVICE_REQUEST;
+}
+
+static NTSTATUS GdxDevCtrlHook(PDEVICE_OBJECT Dev, PIRP Irp) {
+    if (Dev == g_GdxCtrlDev) return GdxCtrlDispatch(Dev, Irp);
+    return g_GdxHidDevCtrl ? g_GdxHidDevCtrl(Dev, Irp) : STATUS_INVALID_DEVICE_REQUEST;
+}
+
 static NTSTATUS GdxPassThrough(PDEVICE_OBJECT Dev, PIRP Irp) {
+    if (Dev == g_GdxCtrlDev) {
+        PIO_STACK_LOCATION sl = IoGetCurrentIrpStackLocation(Irp);
+        NTSTATUS st = (sl->MajorFunction == IRP_MJ_CREATE ||
+                       sl->MajorFunction == IRP_MJ_CLOSE ||
+                       sl->MajorFunction == 0x12U)
+                      ? STATUS_SUCCESS : STATUS_INVALID_DEVICE_REQUEST;
+        hid_complete_irp(Irp, st, 0U);
+        return st;
+    }
     HID_DEVICE_EXTENSION *h = (HID_DEVICE_EXTENSION *)Dev->DeviceExtension;
     IoSkipCurrentIrpStackLocation(Irp);
     return IoCallDriver(h->NextDeviceObject, Irp);
 }
 
-static VOID GdxUnload(PDRIVER_OBJECT DriverObject) { (void)DriverObject; }
+static VOID GdxUnload(PDRIVER_OBJECT DriverObject) {
+    PDEVICE_OBJECT ctrl = g_GdxCtrlDev;
+    g_GdxCtrlDev = NULL;
+    if (g_GdxCtrlSymLinked) {
+        (void)IoDeleteSymbolicLink(&g_GdxCtrlSymLink);
+        g_GdxCtrlSymLinked = FALSE;
+    }
+    if (ctrl) IoDeleteDevice(ctrl);
+    if (g_GdxHidUnload) g_GdxHidUnload(DriverObject);
+}
 
 NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) {
+    KeInitializeSpinLock(&g_GdxGlobalLock);
     DriverObject->DriverUnload = GdxUnload;
     DriverObject->DriverExtension->AddDevice = GdxAddDevice;
     for (int i = 0; i <= IRP_MJ_MAXIMUM_FUNCTION; ++i) DriverObject->MajorFunction[i] = GdxPassThrough;
@@ -1429,5 +2020,33 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
     DriverObject->MajorFunction[IRP_MJ_PNP] = GdxPnp;
 
     HID_MINIDRIVER_REGISTRATION reg = { 1, DriverObject, RegistryPath, sizeof(GDX_DEV_EXT), FALSE, {0} };
-    return HidRegisterMinidriver(&reg);
+    NTSTATUS st = HidRegisterMinidriver(&reg);
+    if (!NT_SUCCESS(st)) return st;
+
+    g_GdxHidCreate  = DriverObject->MajorFunction[IRP_MJ_CREATE];
+    g_GdxHidClose   = DriverObject->MajorFunction[IRP_MJ_CLOSE];
+    g_GdxHidCleanup = DriverObject->MajorFunction[0x12U /* IRP_MJ_CLEANUP */];
+    g_GdxHidDevCtrl = DriverObject->MajorFunction[IRP_MJ_DEVICE_CONTROL];
+    g_GdxHidUnload  = DriverObject->DriverUnload;
+    DriverObject->MajorFunction[IRP_MJ_CREATE]          = GdxCreateHook;
+    DriverObject->MajorFunction[IRP_MJ_CLOSE]           = GdxCloseHook;
+    DriverObject->MajorFunction[0x12U /* CLEANUP */]    = GdxCleanupHook;
+    DriverObject->MajorFunction[IRP_MJ_DEVICE_CONTROL]  = GdxDevCtrlHook;
+    DriverObject->DriverUnload                          = GdxUnload;
+
+    UNICODE_STRING devName;
+    RtlInitUnicodeString(&devName, GOODIX_TOUCH_CTRL_DEV_NAME);
+    RtlInitUnicodeString(&g_GdxCtrlSymLink, GOODIX_TOUCH_CTRL_SYMLINK);
+    PDEVICE_OBJECT ctrl = NULL;
+    if (NT_SUCCESS(IoCreateDevice(DriverObject, 0U, &devName, FILE_DEVICE_UNKNOWN, FILE_DEVICE_SECURE_OPEN, FALSE, &ctrl)) && ctrl) {
+        if (NT_SUCCESS(IoCreateSymbolicLink(&g_GdxCtrlSymLink, &devName))) {
+            g_GdxCtrlSymLinked = TRUE;
+            ctrl->Flags |= DO_BUFFERED_IO;
+            ctrl->Flags &= ~DO_DEVICE_INITIALIZING;
+            g_GdxCtrlDev = ctrl;
+        } else {
+            IoDeleteDevice(ctrl);
+        }
+    }
+    return STATUS_SUCCESS;
 }

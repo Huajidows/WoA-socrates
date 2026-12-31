@@ -570,13 +570,12 @@ static VOID ApplyBattmgrSnapshot(PWR_EXT *ext, const WINSHENG_BATTMGR_SNAPSHOT *
     ULONG pct     = (snap->Percent <= 100U) ? snap->Percent : 100U;
 
     if ((snap->ValidMask & WINSHENG_BM_VALID_FG12) &&
+        snap->Fg2FccMah > 0U &&
         ((uint64_t)snap->Fg1FccMah + (uint64_t)snap->Fg2FccMah) > 0ULL) {
+        /* Dual-cell (sheng): sum FG1_RM/FCC + FG2_RM/FCC in uAh or mAh */
         uint64_t fcc = (uint64_t)snap->Fg1FccMah + (uint64_t)snap->Fg2FccMah;
         uint64_t rm  = (uint64_t)snap->Fg1RmMah  + (uint64_t)snap->Fg2RmMah;
         if (rm > fcc) rm = fcc;
-        /* Mainline XIAOMI_BATTMGR_SM8550: FG1_RM/FCC + FG2_RM/FCC are reported in uAh
-         * (e.g. 4627000 + 4674000 = 9301000 uAh = 9301 mAh = ~36181 mWh at 3.89V).
-         * Support both uAh (>50000) and mAh cleanly without 1000x overflow. */
         uint64_t fccMah = (fcc > 50000ULL) ? ((fcc + 500ULL) / 1000ULL) : fcc;
         uint64_t rmMah  = (fcc > 50000ULL) ? ((rm  + 500ULL) / 1000ULL) : rm;
         fullMwh = (ULONG)((fccMah * SHENG_DESIGN_MV + 500ULL) / 1000ULL);
@@ -584,8 +583,19 @@ static VOID ApplyBattmgrSnapshot(PWR_EXT *ext, const WINSHENG_BATTMGR_SNAPSHOT *
         remMwh  = (ULONG)((rmMah  * SHENG_DESIGN_MV + 500ULL) / 1000ULL);
         if (remMwh > fullMwh) remMwh = fullMwh;
     } else if (snap->ValidMask & WINSHENG_BM_VALID_SOC) {
+        /* Single-cell (socrates): use real learned FullMah (or FG1_FCC) for FullChargedCapacity
+         * so 5000mAh stock and 6000mAh expanded cells both report true mWh, while mapping
+         * RemainingMwh strictly from hardware FG1_RSOC / BATT_CAPACITY (snap->Percent). */
+        uint64_t fullMah = 0ULL;
         if (snap->FullMah >= 2000U && snap->FullMah <= 20000U) {
-            fullMwh = (ULONG)(((uint64_t)snap->FullMah * SHENG_DESIGN_MV + 500ULL) / 1000ULL);
+            fullMah = (uint64_t)snap->FullMah;
+        } else if ((snap->ValidMask & WINSHENG_BM_VALID_FG12) && snap->Fg1FccMah > 0U) {
+            uint64_t fcc = (uint64_t)snap->Fg1FccMah;
+            uint64_t fccMah = (fcc > 50000ULL) ? ((fcc + 500ULL) / 1000ULL) : fcc;
+            if (fccMah >= 2000ULL && fccMah <= 20000ULL) fullMah = fccMah;
+        }
+        if (fullMah > 0ULL) {
+            fullMwh = (ULONG)((fullMah * SHENG_DESIGN_MV + 500ULL) / 1000ULL);
         } else {
             fullMwh = desMwh;
         }
@@ -932,7 +942,7 @@ static NTSTATUS PwrPnp(PDEVICE_OBJECT fdo, PIRP irp) {
     if (minor == IRP_MN_START_DEVICE) {
         NTSTATUS st = SendSync(ext->LowerDevice, irp);
         if (NT_SUCCESS(st)) {
-            pwr_log("=== QcomPower v2.1.7.0 StartDevice (mainline XIAOMI_BATTMGR_SM8550 + UniXNU#174 + battc.sys) ===\r\n");
+            pwr_log("=== QcomPower v2.1.10.0 StartDevice (mainline XIAOMI_BATTMGR_SM8550 + UniXNU#174 + battc.sys) ===\r\n");
             __atomic_store_n(&ext->Stopping, 0, __ATOMIC_RELEASE);
             KeInitializeEvent(&ext->WakeEvent, SynchronizationEvent, FALSE);
             if (!ext->StopLockInited) {
@@ -1012,7 +1022,7 @@ static NTSTATUS PwrPnp(PDEVICE_OBJECT fdo, PIRP irp) {
                         ZwClose(hTh);
                     }
                 }
-                pwr_log_hex("QcomPower v2.1.7.0: battc OK wmi/cb=", ext->WmiRegistered ? 1u : 0u, ext->BattCbReg ? 1u : 0u);
+                pwr_log_hex("QcomPower v2.1.10.0: battc OK wmi/cb=", ext->WmiRegistered ? 1u : 0u, ext->BattCbReg ? 1u : 0u);
             } else {
                 pwr_log_hex("QcomPower: BatteryClassInitializeDevice FAIL", (uint32_t)st, 0);
             }

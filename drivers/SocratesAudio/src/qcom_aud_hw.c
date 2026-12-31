@@ -5865,9 +5865,14 @@ static VOID QcomAudBattmgrThreadProc(PVOID Context) {
                     BOOLEAN doBattLog = isFirst;
 #endif
                     if (doBattLog) {
-                        QcomAudLogFmt("[BATTMGR] %ssoc=%u%% (raw_cap=%u%% des=%u full=%u tte=%us) fg1=%u/%u fg2=%u/%u mv=%u ma=%d T=%d.%02dC st=%u usb=%u rtype=%u pmax=%uW uv=%u ui=%u ulim=%u ut=%u/%u moist=%u/%u susp=%u hlth=%u soh=%u schg=%u inh=%u pdo2=%08x svid=%04x bq=%u/%u+%u auth=%u/%u pdv=%u fast=%u ucsi=%u/%u/%u\r\n",
+                        QcomAudLogFmt("[BATTMGR] %ssoc=%u%% (rsoc=%u/%d cap=%u.%02u%% dec=%u/%d rawsoc=%u/%d map=%s des=%u full=%u tte=%us) fg1=%u/%u fg2=%u/%u mv=%u ma=%d T=%d.%02dC st=%u usb=%u rtype=%u pmax=%uW uv=%u ui=%u ulim=%u ut=%u/%u moist=%u/%u susp=%u hlth=%u soh=%u schg=%u inh=%u pdo2=%08x svid=%04x bq=%u/%u+%u auth=%u/%u pdv=%u fast=%u ucsi=%u/%u/%u\r\n",
                                       isFirst ? "INIT " : "",
-                                      snap.Percent, (unsigned)(cli.refresh_cap_x100 / 100U), snap.DesignMah, snap.FullMah, snap.TimeToEmptySec, snap.Fg1RmMah, snap.Fg1FccMah, snap.Fg2RmMah, snap.Fg2FccMah,
+                                      snap.Percent, cli.refresh_fg1_rsoc, cli.refresh_fg1_rsoc_ok,
+                                      (unsigned)(cli.refresh_cap_x100 / 100U), (unsigned)(cli.refresh_cap_x100 % 100U),
+                                      cli.refresh_soc_decimal, cli.refresh_soc_decimal_ok,
+                                      cli.refresh_fg_raw_soc, cli.refresh_fg_raw_soc_ok,
+                                      cli.socrates_legacy_xm_map ? "leg" : "os3",
+                                      snap.DesignMah, snap.FullMah, snap.TimeToEmptySec, snap.Fg1RmMah, snap.Fg1FccMah, snap.Fg2RmMah, snap.Fg2FccMah,
                                       snap.VoltageMv, snap.CurrentMa, snap.TempC_x100 / 100,
                                       (snap.TempC_x100 >= 0 ? snap.TempC_x100 : -snap.TempC_x100) % 100,
                                       snap.BattStatus, snap.UsbOnline, snap.RealType, snap.PowerMaxW,
@@ -5904,7 +5909,13 @@ static VOID QcomAudBattmgrThreadProc(PVOID Context) {
                 }
 #else
                 (void)ovpRecoverTried;
-                (void)kbdUlogDumped;
+                if (!kbdUlogDumped && cli.fb_blank_ack_count > 0U && ulogDumps < 10U &&
+                    Hw->Glink.ulog_opened_local && Hw->Glink.ulog_opened_remote) {
+                    if (DumpAdspChargerUlog(Hw, "POST_FB_BLANK") > 0U) {
+                        kbdUlogDumped = TRUE;
+                        ulogDumps++;
+                    }
+                }
 #endif
 
 #if !(SOCRATES_ADSP_ONLY || SOCRATES_AUDIO)
