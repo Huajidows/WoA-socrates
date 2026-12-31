@@ -1,6 +1,6 @@
 # WoA-socrates — Windows 11 ARM64 for Redmi K60 Pro (SM8550 / Snapdragon 8 Gen 2)
 
-> **Redmi K60 Pro (`socrates`)** Windows 11 ARM64 整机移植仓库：包含 UEFI/ACPI、GPU（`Adreno740 v2.19.26.5` 含 1000-nit 硬件局部 HBM 与原生 UMD 修复）、**Goodix 屏下光学指纹 Windows Hello（`GoodixFod v0.4.2.2`，1000-nit 硬件 LHBM + Modern Standby 自动恢复）**、硬件视频编解码（`QcomIris v2.7.0.0` GPU 零拷贝编码）、**低功耗双击亮屏触控（`GoodixBerlinTouch v1.1.0.1`）**、音频/ADSP/真硬件电量计实时同步（`QcomAudio v2.5.4.0` + `QcomPower v2.1.10.0`，FreePPS + 全电量旁路供电）、传感器（ALS + 自动旋转）、性能调度（`SM8550Perf v2.3.5.0`）、实体键 HID 鼠标/组合键、**原生四摄 30 FPS + 12.6MP 拍照 + PM8550 闪光灯**，以及基于 **MBBCx 1.0 + NetAdapterCx 2.4 + MBIMEx 2.0 + IPA v5.5** 的原生 5G NR SA 双卡热插拔蜂窝驱动。
+> **Redmi K60 Pro (`socrates`)** Windows 11 ARM64 整机移植仓库：包含 UEFI/ACPI、GPU（`Adreno740 v2.19.26.5` 含 1000-nit 硬件局部 HBM 与原生 UMD 修复）、**Goodix 屏下光学指纹 Windows Hello（`GoodixFod v0.4.2.3`，1000-nit 硬件 LHBM + Modern Standby 自动恢复 + 锁屏静置零误报）**、硬件视频编解码（`QcomIris v2.7.0.0` GPU 零拷贝编码）、**低功耗双击亮屏触控（`GoodixBerlinTouch v1.1.0.2`）**、音频/ADSP/真硬件电量计实时同步（`QcomAudio v2.5.4.0` + `QcomPower v2.1.10.0`，FreePPS + 全电量旁路供电）、传感器（ALS + 自动旋转）、性能调度（`SM8550Perf v2.3.5.0`）、实体键 HID 鼠标/组合键、**原生四摄 30 FPS + 12.6MP 拍照 + PM8550 闪光灯**，以及基于 **MBBCx 1.0 + NetAdapterCx 2.4 + MBIMEx 2.0 + IPA v5.5** 的原生 5G NR SA 双卡热插拔蜂窝驱动。
 
 [![Platform](https://img.shields.io/badge/SoC-Snapdragon%208%20Gen%202%20(SM8550)-red)]()
 [![OS](https://img.shields.io/badge/OS-Windows%2011%20ARM64%2024H2%2F25H2%2F26H2-blue)]()
@@ -26,8 +26,8 @@
 | **视频编解码** | `QcomIris.sys v2.7.0.0` + `WinQcomIrisMft.dll` | ✅ 可用 | SM8550 Iris v3 VPU（`ACPI\SHNG0008`），1080p120 HEVC Level 6.1 硬件编码：阶段 A 去拷贝/64B 字拷贝/WC DMA 实测 **3.02 ms（331 FPS）**，阶段 B Adreno740→VPU30 硬件零拷贝实测 **2.29 ms（437 FPS）**；安装脚本自动注册 64/32 位 COM MFT |
 | **5G 蜂窝基带** | `SocratesModem.sys` + `SocratesNet.sys v3.0.2.0` (MBBCx 1.0) | ✅ 可用 | 原生 Windows 11 **5G** 图标、5G NR SA/LTE、双卡切换与 `ActiveSlot` 持久化、免切卡双槽零 PII 运营商识别、CMCC/CUCC 稳定重连、IPA v5.5 零拷贝、100% 内存 RMTFS/TFTP（**零 UFS NV 写入**）；独立仓库：[SM8550-WoA-Modem](https://github.com/Huajidows/SM8550-WoA-Modem) |
 | **四摄原生相机** | `K60CamHal.sys` + `K60CamSource.dll` (Win11 Virtual Camera) | ✅ 可用 | 主摄 IMX800 / 前置 OV16A1Q / 超广角 OV08D10 / 微距 OV02B10 **全满帧 30 FPS（含 1080p）**、12.6MP/8MP/4MP/2MP 4 帧 ZSL 独立拍照（~0.30s 快门）、4 线程 Soft-ISP v2 + Auto-HDR LTM + CDAF、10/10 专业模式与 **PM8550 闪光/补光灯**、冷重启 `_PLD` 持久化；独立仓库：[SM8550-WoA-Camera](https://github.com/Huajidows/SM8550-WoA-Camera) |
-| **触摸屏** | `GoodixBerlinTouch.sys v1.1.0.1` | ✅ 可用 | SPI Goodix Berlin GT9916 多点触控；新增息屏低功耗 `0xA6` 手势模式，原生支持**双击亮屏（`0xCC`）与指纹区轻触唤醒（`0x46`）**（经 `HID\GDIX9916&Col02` Modern Standby 唤醒并带防误触冷却保护），暴露 `\\.\GoodixTouch` 控制接口与注册表持久化 |
-| **指纹 / Windows Hello** | `GoodixFod.sys v0.4.2.2` + `GoodixFodEngine.dll` + `GoodixFodOverlay.exe` | ✅ 可用 | Goodix 屏下光学（OFILM 模组，`gfsocrates` TA，由 `@WWK-QwQ` 贡献并联合优化）；联动 `Adreno740 v2.19.26.5` **原厂 1000-nit 硬件 LHBM 光斑**（按下 70ms 稳定后触发，自动适配全亮度区间与横竖屏）；具备 **Modern Standby (S0ix) 唤醒 `ldob9` 供电保活与两级传感器自恢复**、13 秒极速满录、一触秒解（媲美原生安卓）、删除后 TA 孤儿模板自动清理（单组上限 5 枚）；`Extract-SocratesFirmware.py` 已支持一键从本机无损提取 `gfsocrates.elf` 与 `goodix_persist/`；详见 [`drivers/GoodixFod/README.md`](drivers/GoodixFod/README.md) |
+| **触摸屏** | `GoodixBerlinTouch.sys v1.1.0.2` | ✅ 可用 | SPI Goodix Berlin GT9916 多点触控；新增息屏低功耗 `0xA6` 手势模式，原生支持**双击亮屏（`0xCC`）与指纹区唤醒（`0x46`，含 800ms 息屏稳定期、有效触摸面积校验与 80ms 防毛刺确认）**，经 `HID\GDIX9916&Col02` Modern Standby 唤醒并暴露 `\\.\GoodixTouch` 控制接口与注册表持久化 |
+| **指纹 / Windows Hello** | `GoodixFod.sys v0.4.2.3` + `GoodixFodEngine.dll` + `GoodixFodOverlay.exe` | ✅ 可用 | Goodix 屏下光学（OFILM 模组，`gfsocrates` TA，由 `@WWK-QwQ` 贡献并联合优化）；联动 `Adreno740 v2.19.26.5` **原厂 1000-nit 硬件 LHBM 光斑**（按下 70ms 稳定后触发，自动适配全亮度区间与横竖屏）；具备 **Modern Standby (S0ix) 唤醒 `ldob9` 供电保活、两级传感器自恢复与锁屏无人静置零误报保护**、13 秒极速满录、一触秒解（媲美原生安卓）、删除后 TA 孤儿模板自动清理（单组上限 5 枚）；`Extract-SocratesFirmware.py` 已支持一键从本机无损提取 `gfsocrates.elf` 与 `goodix_persist/`；详见 [`drivers/GoodixFod/README.md`](drivers/GoodixFod/README.md) |
 | **音频 / ADSP / 快充** | `SocratesAdsp.sys` + `QcomAudio.sys v2.5.4.0` | ✅ 可用 | ADSP 启动、双 CS35L41 扬声器/WCD9380 麦克风、FastRPC `sensorspd`、`\Callback\SocratesModemIpcc` 共享中断、FreePPS 快充与 `\\.\SocratesCharge` 全电量旁路供电 (`ForceBypass`)；**新增亮/息屏状态同步（`XM_PROP_FB_BLANK_STATE`）与 `XM_PROP_THERMAL_TEMP` 轮询，唤醒 ADSP `fg_monitor_work` 每 10~20 秒实时读取外置电量计并按原厂 `BATT_CAPACITY` 上报（兼容澎湃 1/2/3 各底包枚举偏移）** |
 | **传感器** | `QcomSensors.sys v2.2.7.0` | ✅ 可用 | 3D 加速度计自动旋转 + 环境光传感器（ALS）；安装脚本自动调用 `tools/enable-socrates-sensors.ps1` 创建 `ROOT\QcomSensors` 节点（绕过 SSDT `_STA=0`） |
 | **电源 / 电池** | `QcomPower.sys v2.1.10.0` | ✅ 可用 | 彻底解除单电芯套用双电芯 `FG1_RM/FCC` 的历史误差，与安卓原生电量 **1:1 实时对齐**（实测满电 100%、重启对比安卓零偏差、12W FurMark 烤机温度与剩余电量每 10~20 秒平稳实时刷新、完整兼容 5000 mAh 原装与 6000 mAh 扩容电池）；停充/旁路时原生同步「已接通电源，未充电」 |
@@ -57,8 +57,8 @@ WoA-socrates/
 │   ├── QcomPower/          # 电源电池驱动 (v2.1.10.0) 与实体键 ShengKeys 驱动源码 (v2.4.0.0)
 │   ├── K60Camera/          # 原生四摄驱动 (K60CamHal.sys + K60CamSource.dll + Soft-ISP v2 + PM8550 闪光灯)
 │   ├── SocratesModem/      # 5G 基带常驻驱动 (SocratesModem.sys) + MBBCx 网卡 (SocratesNet.sys v3.0.2.0)
-│   ├── GoodixBerlinTouch/  # Goodix Berlin SPI 触控与双击/指纹区低功耗唤醒驱动源码 (v1.1.0.1)
-│   ├── GoodixFod/          # Goodix 屏下光学 Windows Hello 指纹栈源码 (v0.4.2.2: WBDI + WBF 引擎 + LHBM FOD 覆盖层)
+│   ├── GoodixBerlinTouch/  # Goodix Berlin SPI 触控与双击/指纹区低功耗唤醒驱动源码 (v1.1.0.2)
+│   ├── GoodixFod/          # Goodix 屏下光学 Windows Hello 指纹栈源码 (v0.4.2.3: WBDI + WBF 引擎 + LHBM FOD 覆盖层)
 │   ├── QcomUsb/            # USB 驱动源码
 │   ├── SocratesAdsp/       # ADSP 加载驱动源码
 │   └── SocratesAudio/      # 音频、FastRPC、FreePPS、全电量旁路供电与 ADSP 真硬件电量计同步驱动源码 (v2.5.4.0)

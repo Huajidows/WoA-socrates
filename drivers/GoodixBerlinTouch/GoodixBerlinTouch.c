@@ -397,6 +397,7 @@ typedef struct _GDX_DEV_EXT {
     volatile ULONG gesture_cmd_fail_count;
     volatile ULONG applied_generation;
     uint64_t       last_wake_ms;
+    uint64_t       gesture_enter_ms;
 } GDX_DEV_EXT;
 
 static KSPIN_LOCK        g_GdxGlobalLock;
@@ -1291,14 +1292,15 @@ static void gdx_enter_gesture_mode(GDX_DEV_EXT *ext) {
     if (!dt && !fod) return;
 
     gdx_release_all_contacts(ext);
-    /* Xiaomi SM8550 GT9916 brl_gesture(): cmd 0xA6, len 6, data0=(dt?0x00:0x80), data1=0x10 */
-    uint8_t d0 = dt ? 0x00U : 0x80U;
-    uint8_t d1 = 0x10U;
+    /* Xiaomi SM8550 GT9916 brl_gesture(): cmd 0xA6, len 6, data0=(dt?0x00:0x80), data1=(fod?0x00:0x10) */
+    uint8_t d0 = dt  ? 0x00U : 0x80U;
+    uint8_t d1 = fod ? 0x00U : 0x10U;
     BOOLEAN ok = gdx_send_cmd2(ext, GDX_GESTURE_CMD, d0, d1);
     uint8_t z = 0U;
     (void)gdx_spi_write(ext, ext->touch_data_addr, &z, 1U);
     __atomic_store_n(&ext->last_gesture_cmd_ok, ok ? 1 : 0, __ATOMIC_RELEASE);
     if (ok) {
+        ext->gesture_enter_ms = gdx_now_ms();
         __atomic_store_n(&ext->gesture_active, 1, __ATOMIC_RELEASE);
         if (ext->tlmm_va && ext->irq_obj) {
             (void)sm8550_tlmm_mask_stray_irqs(ext->tlmm_va, NULL, NULL);
@@ -1338,21 +1340,56 @@ static void gdx_process_gesture_event(GDX_DEV_EXT *ext) {
         return;
     }
     if (status & GDX_GESTURE_EVENT) {
+        uint16_t fodx = (uint16_t)((uint16_t)ev[8] | ((uint16_t)ev[9] << 8));
+        uint16_t fody = (uint16_t)((uint16_t)ev[10] | ((uint16_t)ev[11] << 8));
+        uint8_t  area = ev[12];
         __atomic_store_n(&ext->last_gesture_code, (ULONG)gtype, __ATOMIC_RELEASE);
         {
-            char line[128]; size_t pos = 0;
+            char line[160]; size_t pos = 0;
             ws_append_str(line, sizeof(line), &pos, "Gesture IRQ status=0x");
             ws_append_u64(line, sizeof(line), &pos, status, 1);
             ws_append_str(line, sizeof(line), &pos, " type=0x");
             ws_append_u64(line, sizeof(line), &pos, gtype, 1);
+            if (gtype == GDX_GESTURE_FOD_DOWN || gtype == GDX_GESTURE_FOD_UP) {
+                ws_append_str(line, sizeof(line), &pos, " x=");
+                ws_append_u64(line, sizeof(line), &pos, fodx, 0);
+                ws_append_str(line, sizeof(line), &pos, " y=");
+                ws_append_u64(line, sizeof(line), &pos, fody, 0);
+                ws_append_str(line, sizeof(line), &pos, " area=");
+                ws_append_u64(line, sizeof(line), &pos, area, 0);
+            }
             ws_append_str(line, sizeof(line), &pos, "\r\n");
             ws_log_write(GDX_LOG_PATH, line);
         }
         BOOLEAN dt  = (__atomic_load_n(&ext->double_tap_wake, __ATOMIC_ACQUIRE) != 0);
         BOOLEAN fod = (__atomic_load_n(&ext->fod_zone_wake, __ATOMIC_ACQUIRE) != 0);
-        if ((gtype == GDX_GESTURE_DOUBLE_TAP && dt) ||
-            (gtype == GDX_GESTURE_FOD_DOWN && fod)) {
+        if (gtype == GDX_GESTURE_DOUBLE_TAP && dt) {
             gdx_emit_system_wake(ext, gtype);
+        } else if (gtype == GDX_GESTURE_FOD_DOWN && fod) {
+            uint64_t now = gdx_now_ms();
+            BOOLEAN settled = (ext->gesture_enter_ms == 0ULL || now < ext->gesture_enter_ms || (now - ext->gesture_enter_ms) >= 800ULL);
+            BOOLEAN valid_fod = ((status & 0x08U) != 0U && fodx != 0U && fody != 0U && area >= 16U);
+            if (settled && valid_fod) {
+                /* Confirm finger stays down for 80ms without an immediate 0x55 noise bounce */
+                ws_sleep_ms(80U);
+                uint8_t ev2[20];
+                for (int i = 0; i < 20; ++i) ev2[i] = 0U;
+                BOOLEAN bounced = FALSE;
+                if (gdx_spi_read(ext, ext->touch_data_addr, ev2, 18U) == 0 && ev2[0] != 0U) {
+                    uint8_t z2 = 0U;
+                    (void)gdx_spi_write(ext, ext->touch_data_addr, &z2, 1U);
+                    if ((ev2[0] & GDX_GESTURE_EVENT) && ev2[4] == GDX_GESTURE_FOD_UP) {
+                        bounced = TRUE;
+                    }
+                }
+                if (!bounced) {
+                    gdx_emit_system_wake(ext, gtype);
+                } else {
+                    ws_log_write(GDX_LOG_PATH, "Ignored transient FOD 0x46->0x55 bounce\r\n");
+                }
+            } else {
+                ws_log_write(GDX_LOG_PATH, "Ignored noisy FOD 0x46 (unsettled or low area)\r\n");
+            }
         }
     }
 }

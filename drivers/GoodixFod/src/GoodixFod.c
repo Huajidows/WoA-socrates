@@ -513,7 +513,7 @@ static BOOLEAN soc_cancelled(SOC_DEV_EXT *ext, PIRP irp) {
 static int soc_fod_wait_trigger(SOC_DEV_EXT *ext, PIRP irp, uint32_t purpose, uint64_t deadline) {
     for (;;) {
         if (soc_cancelled(ext, irp)) return -7;
-        if (soc_now_ms() >= deadline) return -2;
+        if (deadline != 0ULL && soc_now_ms() >= deadline) return -2;
         KIRQL irql = KeAcquireSpinLockRaiseToDpc(&g_fod_lock);
         if (g_fod_trigger) {
             g_fod_trigger = 0;
@@ -666,14 +666,15 @@ static VOID soc_capture_worker(PVOID Context) {
         } else {
             soc_fod_arm(purpose, 0, 0);
             for (;;) {
-                int wt = soc_fod_wait_trigger(ext, irp, purpose, deadline);
+                int wt = soc_fod_wait_trigger(ext, irp, purpose, 0ULL);
                 if (wt != 1) { result = wt; break; }
+                uint64_t attempt_dl = soc_now_ms() + 10000ULL;
                 if (soc_sensor_wake() == 0) {
                     BOOLEAN done = FALSE;
                     (void)soc_sensor_set_expo();
                     for (uint32_t aretry = 0U; aretry < 2U; aretry++) {
                         if (aretry > 0U && __atomic_load_n(&g_fod_down, __ATOMIC_ACQUIRE) == 0) break;
-                        if (soc_cancelled(ext, irp) || soc_now_ms() >= deadline) break;
+                        if (soc_cancelled(ext, irp) || soc_now_ms() >= attempt_dl) break;
                         if (soc_sensor_capture(2U, retry) != 0) break;
                         uint32_t ast = 0, a1c = 0, a28 = 0, a30 = 0;
                         uint64_t a2c = 0;
@@ -811,8 +812,9 @@ static VOID soc_capture_worker(PVOID Context) {
         if (capture_ok) {
             soc_fill_bir(buf, needed, purpose, flags, &tok);
         } else {
-            out->WinBioHresult = (result == -7) ? WS_WINBIO_E_CANCELED : WS_WINBIO_E_BAD_CAPTURE;
-            out->SensorStatus = (result == -7) ? WINBIO_SENSOR_READY : WINBIO_SENSOR_REJECT;
+            BOOLEAN silent_cancel = (result == -7) || (result == -2 && result_status == 0U);
+            out->WinBioHresult = silent_cancel ? WS_WINBIO_E_CANCELED : WS_WINBIO_E_BAD_CAPTURE;
+            out->SensorStatus = silent_cancel ? WINBIO_SENSOR_READY : WINBIO_SENSOR_REJECT;
             out->RejectDetail = WINBIO_FP_POOR_QUALITY;
         }
         soc_complete_irp(irp, cancelled ? STATUS_CANCELLED : STATUS_SUCCESS,
