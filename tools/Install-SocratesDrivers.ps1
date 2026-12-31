@@ -6,14 +6,14 @@
     1. Copies extracted firmware (socrates_fw_extracted\ or optional firmware\) into System32\drivers\.
     2. Verifies Administrator privileges and enables Test Signing if needed.
     3. Imports public test certificates (certs\*.cer) into Root and TrustedPublisher.
-    4. Installs all PnP drivers under .\drivers\ via pnputil (including Adreno740 v2.19.26.2 + ICD JSONs,
+    4. Installs all PnP drivers under .\drivers\ via pnputil (including Adreno740 v2.19.26.5 + ICD JSONs,
        SM8550Perf v2.3.5.0, QcomIris v2.7.0.0 + COM MFT registration).
     5. Installs and registers SocratesModem.sys (AUTO_START) and SocratesNet (MBBCx 5G).
     6. Installs and registers K60CamHal.sys (AUTO_START) + 4 Windows 11 Native Virtual Cameras.
     7. Creates ROOT\QcomSensors via tools\enable-socrates-sensors.ps1 (ALS + auto-rotation).
-    8. Installs the GoodixFod Windows Hello fingerprint stack (WBDI driver + WBF engine adapter
-       + FOD illumination service) via tools\Install-GoodixFod.ps1 when drivers\GoodixFod exists.
-    9. Verifies all 18 required firmware and Vulkan ICD files are in place.
+    8. Installs the GoodixFod v0.4.2.2 Windows Hello fingerprint stack (WBDI driver + WBF engine adapter
+       + 1000-nit hardware LHBM FOD overlay service) via tools\Install-GoodixFod.ps1.
+    9. Verifies all 20 required firmware and Vulkan ICD files are in place.
 #>
 param(
     [switch]$SkipModem,
@@ -31,14 +31,14 @@ if (-not (Test-Path "$Root\drivers") -and (Test-Path "$Root\..\drivers")) {
     $Root = (Resolve-Path "$Root\..").Path
 }
 
-Write-Host "=== WoA-socrates v1.2.0 Driver Installer (Redmi K60 Pro / SM8550) ===" -ForegroundColor Cyan
+Write-Host "=== WoA-socrates v1.3.0 Driver Installer (Redmi K60 Pro / SM8550) ===" -ForegroundColor Cyan
 Write-Host "Package root: $Root"
 
 $drvRoot = Join-Path $env:SystemRoot "System32\drivers"
 
 # 0. Deploy user-extracted firmware (socrates_fw_extracted\ or optional firmware\)
 if (-not $SkipFirmware) {
-    $fwDirs = @("adreno740", "qca", "WinShengFw", "socrates_modem", "socrates_adsp", "socrates_persist")
+    $fwDirs = @("adreno740", "qca", "WinShengFw", "socrates_modem", "socrates_adsp", "socrates_persist", "goodix_persist")
     $sources = @()
     foreach ($cand in @(
         (Join-Path $Root "socrates_fw_extracted"),
@@ -56,6 +56,11 @@ if (-not $SkipFirmware) {
                 Copy-Item -Path (Join-Path $s "*") -Destination $d -Recurse -Force
                 Write-Host "[FW] $srcRoot\$sub -> $d" -ForegroundColor Green
             }
+        }
+        $gfTa = Join-Path $srcRoot "gfsocrates.elf"
+        if (Test-Path -LiteralPath $gfTa) {
+            Copy-Item -LiteralPath $gfTa -Destination (Join-Path $drvRoot "gfsocrates.elf") -Force
+            Write-Host "[FW] $gfTa -> $drvRoot\gfsocrates.elf" -ForegroundColor Green
         }
     }
 }
@@ -212,7 +217,7 @@ if (-not $SkipFingerprint) {
     }
 }
 
-# 8. Preflight verification of all 18 required firmware & Vulkan ICD files
+# 8. Preflight verification of all 20 required firmware & Vulkan ICD files
 $need = @(
     "$drvRoot\adreno740\gmu_gen70200.bin",
     "$drvRoot\adreno740\a740_sqe.fw",
@@ -230,6 +235,8 @@ $need = @(
     "$drvRoot\socrates_adsp\adsp.mdt",
     "$drvRoot\socrates_adsp\adsp_dtb.mdt",
     "$drvRoot\socrates_persist\sensors\registry\registry",
+    "$drvRoot\gfsocrates.elf",
+    "$drvRoot\goodix_persist\cali_data.so",
     "$env:SystemRoot\System32\freedreno_icd.aarch64.json",
     "$env:SystemRoot\SysWOW64\freedreno_icd.x86.json"
 )
@@ -240,7 +247,7 @@ if ($missing.Count -gt 0) {
     Write-Warning "Run 'python tools\Extract-SocratesFirmware.py' from your own K60 Pro in Android (root + USB debugging),"
     Write-Warning "place socrates_fw_extracted\ next to this installer, and re-run Install-SocratesDrivers.ps1."
 } else {
-    Write-Host "[OK] All 18 required firmware & Vulkan ICD files verified in place!" -ForegroundColor Green
+    Write-Host "[OK] All 20 required firmware & Vulkan ICD files verified in place!" -ForegroundColor Green
 }
 
 Write-Host ""

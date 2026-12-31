@@ -17,6 +17,13 @@ or copy the generated folders to ``C:\\Windows\\System32\\drivers\\`` yourself:
     adreno740/         -> ...\\drivers\\adreno740\\
     qca/               -> ...\\drivers\\qca\\
     WinShengFw/        -> ...\\drivers\\WinShengFw\\
+    gfsocrates.elf     -> ...\\drivers\\gfsocrates.elf
+    goodix_persist/    -> ...\\drivers\\goodix_persist\\
+
+v1.3.0 additions:
+  * extracts Goodix FOD fingerprint TA (gfsocrates.mdt + .b* reassembled into
+    gfsocrates.elf) and /mnt/vendor/persist/goodix/ calibration files into
+    goodix_persist/ (required by GoodixFod Windows Hello driver).
 
 v1.2.0 improvements over v1.1.0:
   * extracts adsp_dtb.* and modem_dtb.* (missed by adsp.* / modem.* globs);
@@ -56,6 +63,12 @@ SEARCH_DIRS_BT = (
     "/bt_firmware/image",
 )
 SEARCH_DIRS_VPU = ("/vendor/firmware", "/vendor/firmware_mnt/image", "/firmware/image")
+SEARCH_DIRS_FOD = (
+    "/vendor/firmware_mnt/image",
+    "/odm/firmware",
+    "/vendor/firmware",
+    "/firmware/image",
+)
 
 
 def adb(serial: str | None, *args: str) -> bytes:
@@ -203,20 +216,36 @@ def reassemble_split_elf(mdt: bytes, segments: dict[int, bytes]) -> bytes | None
     return bytes(out)
 
 
-def pull_zap_mbn(serial: str | None, dst_path: pathlib.Path) -> str | None:
-    """Extract a740_zap.mbn directly or reassemble from a740_zap.mdt + .b*."""
+def _elf_phnum(mdt: bytes) -> int:
+    if len(mdt) >= 52 and mdt[:4] == b"\x7fELF":
+        if mdt[4] == 1:
+            return struct.unpack_from("<H", mdt, 44)[0]
+        if mdt[4] == 2 and len(mdt) >= 64:
+            return struct.unpack_from("<H", mdt, 56)[0]
+    return 16
+
+
+def pull_split_elf(
+    serial: str | None,
+    stem: str,
+    direct_names: tuple[str, ...],
+    search_dirs: tuple[str, ...],
+    dst_path: pathlib.Path,
+) -> str | None:
+    """Extract a flat ELF/MBN directly or reassemble from <stem>.mdt + .bNN."""
     direct = pull_first_match(
-        serial, [f"{d}/a740_zap.mbn" for d in SEARCH_DIRS_GPU], dst_path
+        serial, [f"{d}/{n}" for n in direct_names for d in search_dirs], dst_path
     )
     if direct:
         return direct
-    for d in SEARCH_DIRS_GPU:
-        mdt_path = f"{d}/a740_zap.mdt"
+    for d in search_dirs:
+        mdt_path = f"{d}/{stem}.mdt"
         if remote_file_exists(serial, mdt_path):
             mdt = pull_file_bytes(serial, mdt_path)
+            n_ph = max(1, min(_elf_phnum(mdt), 32))
             segs: dict[int, bytes] = {}
-            for idx in range(16):
-                bpath = f"{d}/a740_zap.b{idx:02d}"
+            for idx in range(n_ph):
+                bpath = f"{d}/{stem}.b{idx:02d}"
                 if remote_file_exists(serial, bpath):
                     segs[idx] = pull_file_bytes(serial, bpath)
             flat = reassemble_split_elf(mdt, segs)
@@ -225,6 +254,18 @@ def pull_zap_mbn(serial: str | None, dst_path: pathlib.Path) -> str | None:
                 dst_path.write_bytes(flat)
                 return f"{mdt_path} + .b* (reassembled {len(flat)} B)"
     return None
+
+
+def pull_zap_mbn(serial: str | None, dst_path: pathlib.Path) -> str | None:
+    """Extract a740_zap.mbn directly or reassemble from a740_zap.mdt + .b*."""
+    return pull_split_elf(serial, "a740_zap", ("a740_zap.mbn",), SEARCH_DIRS_GPU, dst_path)
+
+
+def pull_goodix_ta(serial: str | None, dst_path: pathlib.Path) -> str | None:
+    """Extract gfsocrates.elf directly or reassemble from gfsocrates.mdt + .b*."""
+    return pull_split_elf(
+        serial, "gfsocrates", ("gfsocrates.elf", "gfsocrates.mbn"), SEARCH_DIRS_FOD, dst_path
+    )
 
 
 def pull_nv(serial: str | None, local_dir: pathlib.Path) -> int:
@@ -256,6 +297,7 @@ def main() -> int:
     ap.add_argument("--skip-sensors", action="store_true", help="Skip persist/sensor registry files.")
     ap.add_argument("--skip-modem-pr", action="store_true", help="Skip modem_pr read-only tree.")
     ap.add_argument("--skip-gpu-bt-vpu", action="store_true", help="Skip Adreno740/QCA BT/Iris VPU blobs.")
+    ap.add_argument("--skip-fod", action="store_true", help="Skip Goodix FOD TA and calibration files.")
     args = ap.parse_args()
 
     verify_device(args.serial)
@@ -263,23 +305,23 @@ def main() -> int:
     modem_dir = out / "socrates_modem"
     adsp_dir = out / "socrates_adsp"
 
-    print("[1/6] Extracting MPSS + modem_dtb + IPA firmware -> socrates_modem/ ...")
+    print("[1/7] Extracting MPSS + modem_dtb + IPA firmware -> socrates_modem/ ...")
     n_modem = 0
     for pat in ("modem.*", "modem_dtb.*", "mba.*", "qdsp6m.*", "ipa_fws.*"):
         n_modem += pull_glob(args.serial, "/vendor/firmware_mnt/image", pat, modem_dir)
     n_ipa = pull_glob(args.serial, "/vendor/firmware", "ipa_fws.*", modem_dir)
     print(f"      Extracted {n_modem + n_ipa} files into {modem_dir}")
 
-    print("[2/6] Extracting ADSP + adsp_dtb + battmgr firmware -> socrates_adsp/ ...")
+    print("[2/7] Extracting ADSP + adsp_dtb + battmgr firmware -> socrates_adsp/ ...")
     n_adsp = 0
     for pat in ("adsp.*", "adsp_dtb.*", "adspr.*", "adsps.*", "adspua.*", "battmgr.*"):
         n_adsp += pull_glob(args.serial, "/vendor/firmware_mnt/image", pat, adsp_dir)
     print(f"      Extracted {n_adsp} files into {adsp_dir}")
 
     if args.skip_modem_pr:
-        print("[3/6] modem_pr tree: skipped")
+        print("[3/7] modem_pr tree: skipped")
     else:
-        print("[3/6] Extracting /vendor/firmware_mnt/image/modem_pr -> socrates_modem/readonly/firmware/image/modem_pr/ ...")
+        print("[3/7] Extracting /vendor/firmware_mnt/image/modem_pr -> socrates_modem/readonly/firmware/image/modem_pr/ ...")
         n_pr = pull_tree(
             args.serial,
             "/vendor/firmware_mnt/image/modem_pr",
@@ -289,24 +331,24 @@ def main() -> int:
             print(f"      Extracted {n_pr} files (TFTP /readonly/firmware/image/modem_pr/...)")
 
     if args.skip_nv:
-        print("[4/6] NV banks: skipped")
+        print("[4/7] NV banks: skipped")
     else:
-        print("[4/6] Copying NV banks -> socrates_modem/nv_ro/ (byte-safe adb exec-out) ...")
+        print("[4/7] Copying NV banks -> socrates_modem/nv_ro/ (byte-safe adb exec-out) ...")
         n_nv = pull_nv(args.serial, modem_dir / "nv_ro")
         print(f"      {n_nv}/4 NV banks extracted (read-only RAM snapshot; never written back)")
 
     if args.skip_sensors:
-        print("[5/6] Sensors: skipped")
+        print("[5/7] Sensors: skipped")
     else:
-        print("[5/6] Copying sensors files -> socrates_persist/sensors/ ...")
+        print("[5/7] Copying sensors files -> socrates_persist/sensors/ ...")
         persist_dir = out / "socrates_persist" / "sensors"
         pull_tree(args.serial, "/mnt/vendor/persist/sensors", persist_dir)
         pull_tree(args.serial, "/vendor/etc/sensors", persist_dir)
 
     if args.skip_gpu_bt_vpu:
-        print("[6/6] GPU / Bluetooth / Iris VPU firmware: skipped")
+        print("[6/7] GPU / Bluetooth / Iris VPU firmware: skipped")
     else:
-        print("[6/6] Extracting GPU (Adreno740), Bluetooth (QCA), and Iris VPU firmware ...")
+        print("[6/7] Extracting GPU (Adreno740), Bluetooth (QCA), and Iris VPU firmware ...")
         gpu_dir = out / "adreno740"
         qca_dir = out / "qca"
         vpu_dir = out / "WinShengFw" / "fw_video"
@@ -345,10 +387,22 @@ def main() -> int:
                 print(f"             - {m}")
             print("             Tip: check /vendor/firmware or linux-firmware (qcom/a740_sqe.fw, qcom/gmu_gen70200.bin, qca/hmtbtfw20.tlv, qca/hmtnv20.bin).")
 
+    if args.skip_fod:
+        print("[7/7] Goodix FOD fingerprint TA / calibration: skipped")
+    else:
+        print("[7/7] Extracting Goodix FOD TA (gfsocrates.elf) and calibration -> goodix_persist/ ...")
+        fod_ta = pull_goodix_ta(args.serial, out / "gfsocrates.elf")
+        if fod_ta:
+            print(f"      [OK]   {'gfsocrates.elf':<34s} <- {fod_ta}")
+        else:
+            print(f"      [MISS] {'gfsocrates.elf':<34s} (not found on device partitions)")
+        pull_tree(args.serial, "/mnt/vendor/persist/goodix", out / "goodix_persist")
+
     print("\n[DONE] Place socrates_fw_extracted\\ next to Install-SocratesDrivers.ps1 (auto-copied),")
-    print("       or copy all generated folders directly into C:\\Windows\\System32\\drivers\\:")
-    for sub in ("socrates_modem", "socrates_adsp", "socrates_persist", "adreno740", "qca", "WinShengFw"):
+    print("       or copy all generated folders/files directly into C:\\Windows\\System32\\drivers\\:")
+    for sub in ("socrates_modem", "socrates_adsp", "socrates_persist", "adreno740", "qca", "WinShengFw", "goodix_persist"):
         print(f"       {out / sub} -> C:\\Windows\\System32\\drivers\\{sub}\\")
+    print(f"       {out / 'gfsocrates.elf'} -> C:\\Windows\\System32\\drivers\\gfsocrates.elf")
     print("\n[PRIVACY WARNING] DO NOT share socrates_fw_extracted\\ with others or upload it to public cloud drives/repos!")
     print("                  It contains proprietary Qualcomm blobs and your device-unique NV/persist calibration (IMEI/RF).")
     return 0

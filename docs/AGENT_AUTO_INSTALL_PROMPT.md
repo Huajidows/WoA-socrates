@@ -24,7 +24,7 @@
 
 ### 二、参考资料与资产位置
 - 仓库地址：`https://github.com/Huajidows/WoA-socrates`（或我本地已克隆的 `WoA-socrates` 目录）
-- 最新完整整合包：`WoA-socrates-v1.2.0-arm64.zip`（一站式包含 `Install-SocratesDrivers.ps1`、全套最新测试签名驱动 `Adreno740 v2.19.26.2 + ICD JSON` / `QcomIris v2.7.0.0` / `SM8550Perf v2.3.5.0` / `QcomAudio v2.5.2.0` / `ShengKeys v2.4.0.0` / `QcomSensors` / 原生四摄 / 5G 基带、公钥证书、`tools/Prepare-OfflineWinRM.py` / `Enable-WinRM.ps1` / `Disable-WinRM.ps1`、通用安全 `UEFI-socrates-v0.7-safe8g-windows.img` 与实验性 12G `UEFI-socrates-v0.7-12g-experimental-windows.img` 及对应双启动 FD；**不含闭源 Wi-Fi 驱动及高通固件**）
+- 最新完整整合包：`WoA-socrates-v1.3.0-arm64.zip`（一站式包含 `Install-SocratesDrivers.ps1`、全套最新测试签名驱动 `Adreno740 v2.19.26.5 (1000-nit LHBM) + ICD JSON` / `GoodixFod v0.4.2.2 (Windows Hello 屏下指纹)` / `QcomIris v2.7.0.0` / `SM8550Perf v2.3.5.0` / `QcomAudio v2.5.2.0` / `ShengKeys v2.4.0.0` / `QcomSensors` / 原生四摄 / 5G 基带、公钥证书、`tools/Prepare-OfflineWinRM.py` / `Enable-WinRM.ps1` / `Disable-WinRM.ps1`、通用安全 `UEFI-socrates-v0.7-safe8g-windows.img` 与实验性 12G `UEFI-socrates-v0.7-12g-experimental-windows.img` 及对应双启动 FD；**不含闭源 Wi-Fi 驱动及高通/汇顶专有固件**）
 - Wi-Fi 7 驱动来源（前置拉取，不随仓打包）：
   - **方案 A（推荐，WHQL 签名免测试签名即开即用）**：Qualcomm `qcwlanhmt8380` `1.0.4458.2600`（来源：[SharkyWoA/SharkyWoA-sheng Releases](https://github.com/SharkyWoA/SharkyWoA-sheng/releases) 发行包内 `dist/drivers/QcomWcn7850Wifi/`，或 [Microsoft Update Catalog](https://www.catalog.update.microsoft.com/Search.aspx?q=Qualcomm+FastConnect+7800)）
   - **方案 B（开源）**：[UniXNU/Ath12kWifi](https://github.com/UniXNU/Ath12kWifi)
@@ -62,6 +62,7 @@
   - `socrates_adsp/adsp.mdt`、`socrates_adsp/adsp_dtb.mdt`
   - `socrates_persist/sensors/registry/registry`
   - `adreno740/{gmu_gen70200.bin,a740_sqe.fw,a740_zap.mbn}`、`qca/{hmtbtfw20.tlv,hmtnv20.bin}`、`WinShengFw/fw_video/vpu30_4v.mbn`
+  - `gfsocrates.elf`、`goodix_persist/cali_data.so`（Windows Hello 屏下指纹 TA 与光学标定文件）
 
 #### 阶段 4：重分区、格式化与推荐快速部署（4Kn VHDX 离线预装驱动 + 离线 WinRM + BCD 修补 + 流式直写，需我确认后执行）
 - 先确认我是否需要保留 `userdata` 内的 Android 个人数据（**必须明确划清风险边界**）：
@@ -74,7 +75,7 @@
   1. 在电脑端通过 `virtdisk.dll` 创建原生 **4Kn（4096B 逻辑/物理扇区）** 约 24 GiB VHDX，格式化为 4Kn NTFS 并挂载为 `W:`，另建临时 FAT32 VHD 挂载为 `Y:`；
   2. `dism /Apply-Image /ImageFile:"<ISO>:\sources\install.wim" /Index:<PRO_INDEX> /ApplyDir:W:\`；
   3. **离线批量预注入全套驱动（含前置放入的 `drivers\QcomWcn7850Wifi\` 与 `drivers\Adreno740\freedreno_icd.{aarch64,x86}.json`）**：`dism /Image:W:\ /Add-Driver /Driver:"<RELEASE>\drivers" /Recurse /ForceUnsigned`；
-  4. 预置 `SocratesModem.sys`、`socrates_modem_ctl.exe`、全部 6 组提取固件（`socrates_modem` / `socrates_adsp` / `socrates_persist` / `adreno740` / `qca` / `WinShengFw`）至 `W:\Windows\System32\drivers\`，并将 Release 驱动包与 `socrates_fw_extracted\` 拷入 `W:\WoA-socrates\`；
+  4. 预置 `SocratesModem.sys`、`socrates_modem_ctl.exe`、全部 7 组提取固件（`socrates_modem` / `socrates_adsp` / `socrates_persist` / `adreno740` / `qca` / `WinShengFw` / `gfsocrates.elf` + `goodix_persist`）至 `W:\Windows\System32\drivers\`，并将 Release 驱动包与 `socrates_fw_extracted\` 拷入 `W:\WoA-socrates\`；
   5. **离线提前部署本地子网 WinRM（TCP 5985）与可选预制本地管理员**：
      - 若我在阶段 1 选择**预制本地管理员并跳过 OOBE**：运行 `python tools/Prepare-OfflineWinRM.py --win-root W:\ --username <我提供的用户名> --password <我提供的密码> [--wifi-ssid <热点名> --wifi-password <热点密码>]`（生成 ARM64 `W:\Windows\Panther\Unattend.xml`，首登自动连热点、设 Private 网络、开本地子网 WinRM 并自动删除 `Unattend.xml` 与临时热点 XML）；
      - 若我选择**手动走 OOBE（不预制用户）**：运行 `python tools/Prepare-OfflineWinRM.py --win-root W:\ [--wifi-ssid <热点名> --wifi-password <热点密码>]`（预置 `W:\Windows\Setup\Scripts\SetupComplete.cmd` 开机自动启用本地子网 WinRM）；
@@ -92,7 +93,7 @@
   - 若走了手动 OOBE：如需离线创建本地账号，在 OOBE 界面通过外接键盘（OTG/Type-C 拓展坞）或右下角辅助功能开启「屏幕键盘」按 `Shift+F10` 执行 `start ms-cxh:localonly`（Win11 25H2+ 推荐）或 `OOBE\BYPASSNRO`；进桌面连入电脑热点后，`SetupComplete.cmd` 已开启 WinRM（若未生效，在管理员 PowerShell 运行 `C:\WoA-socrates\tools\Enable-WinRM.ps1` 或 3 行兜底：`Set-NetConnectionProfile -NetworkCategory Private`、`Enable-PSRemoting -Force`、`winrm set winrm/config/service/auth '@{Basic="true"}'`）。
 - 接管后在手机 Windows 上以管理员身份执行：
   1. `diskpart` → `select volume C` → **`extend filesystem`**（注意不是 `extend`！）扩展 C: 文件系统至整个 `win11` 分区；
-  2. 运行 `C:\WoA-socrates\Install-SocratesDrivers.ps1`（自动部署固件、导入测试公钥证书、注册 `WinQcomIrisMft`、配置 `SocratesModem` + `SocratesNet`、部署四摄、创建 `ROOT\QcomSensors` 传感器节点并执行 18 项固件/ICD 完整性校验）；
+  2. 运行 `C:\WoA-socrates\Install-SocratesDrivers.ps1`（自动部署全部 7 组固件、导入测试公钥证书、注册 `WinQcomIrisMft`、配置 `SocratesModem` + `SocratesNet`、部署四摄、创建 `ROOT\QcomSensors` 传感器节点、安装 `GoodixFod v0.4.2.2` 屏下指纹栈并执行 20 项固件/ICD 完整性校验）；
 - 若我需要开机双启动菜单（保留我的原厂/KernelSU/Magisk Root）：
   1. 使用 `python tools/patch_socrates_dualboot.py --orig backup_socrates/boot_a_orig.img --shim uefi/BootShim.Dualboot.bin --fd uefi/SILICIUM_UEFI_socrates_v07_safe8g_dualboot.fd --out boot_a_socrates_dualboot.img`（或经我同意选用 `..._12g_experimental_dualboot.fd`）合成双启动镜像；
   2. 先 `fastboot -s <SERIAL> boot boot_a_socrates_dualboot.img` 临时验证双系统均可正常启动，经我确认后再 `fastboot -s <SERIAL> flash boot_a boot_a_socrates_dualboot.img`。

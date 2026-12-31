@@ -439,6 +439,7 @@ VOID     DispWaitBoNotScanning(A740_BO *Bo, ULONG TimeoutMs, BOOLEAN AllowNoFlip
 BOOLEAN  DispWaitBoNotScanningForWrite(A740_BO *Bo);
 BOOLEAN  DispIsOwnerAsidScanning(USHORT OwnerAsid);
 VOID     DispGetUbwcInfo(struct topazgpu_dpu_ubwc_info *Out);
+ULONG    DispSetSocratesFodHbm(ULONG Mode, ULONG TimeoutMs, ULONG *OutOkPackets);
 VOID     DispNoteGpuRecovery(ULONG Epoch, ULONG SubmittedWatermark);
 BOOLEAN  DispRecoveryDrainReady(VOID);
 VOID     DispScanoutLock(VOID);

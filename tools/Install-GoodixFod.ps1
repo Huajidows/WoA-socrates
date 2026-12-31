@@ -21,6 +21,8 @@
     If present, they are copied from:
         drivers\GoodixFod\firmware\gfsocrates.elf + goodix_persist\
         firmware\gfsocrates.elf + goodix_persist\               (package root)
+        socrates_fw_extracted\gfsocrates.elf + goodix_persist\  (Extract-SocratesFirmware.py output)
+        ..\socrates_fw_extracted\gfsocrates.elf + goodix_persist\
     Otherwise the copies already in System32\drivers are kept.  goodix_state (enrolled
     templates) is never wiped by this script.
 
@@ -70,6 +72,26 @@ function Section([string]$Msg) {
     Write-Host "=== $Msg ===" -ForegroundColor Cyan
 }
 
+# Windows PowerShell 5.1 ignores $PSNativeCommandUseErrorActionPreference and converts
+# any stderr line from native tools (net.exe / sc.exe / pnputil.exe) into a terminating
+# NativeCommandError when $ErrorActionPreference = 'Stop'. Run native calls under 'Continue'
+# and return stdout+stderr + exit code explicitly.
+function Invoke-NativeCapture {
+    param(
+        [Parameter(Mandatory)][string]$FilePath,
+        [string[]]$Arguments = @()
+    )
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $out = (& $FilePath @Arguments 2>&1 | Out-String)
+        $code = $LASTEXITCODE
+        return [pscustomobject]@{ ExitCode = $code; Output = $out }
+    } finally {
+        $ErrorActionPreference = $prev
+    }
+}
+
 foreach ($f in @($inf, $pkgSys, $pkgEng, $pkgOvl, $cat)) {
     if (-not (Test-Path -LiteralPath $f)) {
         throw "Missing release file: $f  (build and sign the GoodixFod package before installing; the catalog must be signed)."
@@ -114,7 +136,7 @@ function Get-GoodixFodSvcState {
 # 1) stop the users of the WBDI device / overlay
 # ---------------------------------------------------------------------------
 Section 'Stopping Windows Biometric Service'
-& net.exe stop WbioSrvc 2>&1 | Out-Null
+$null = Invoke-NativeCapture -FilePath 'net.exe' -Arguments @('stop', 'WbioSrvc')
 for ($w = 0; $w -lt 40; $w++) {
     $ws = Get-Service -Name WbioSrvc -ErrorAction SilentlyContinue
     if (-not $ws -or $ws.Status -eq 'Stopped') { break }
@@ -128,7 +150,7 @@ try {
 Start-Sleep -Milliseconds 500
 
 Section 'Stopping GoodixFodOverlay service'
-& sc.exe stop $overlaySvc 2>$null | Out-Null
+$null = Invoke-NativeCapture -FilePath 'sc.exe' -Arguments @('stop', $overlaySvc)
 for ($w = 0; $w -lt 20; $w++) {
     $os = Get-Service -Name $overlaySvc -ErrorAction SilentlyContinue
     if (-not $os -or $os.Status -eq 'Stopped') { break }
@@ -150,8 +172,8 @@ if ($svcState -eq 2) {
 if ($svcState -eq 2) {
     Write-Host '[fp] The GoodixFod driver service is marked for deletion (0x430).' -ForegroundColor Red
     Write-Host '     Windows only clears this at reboot. Reboot and run the installer again.' -ForegroundColor Yellow
-    try { & net.exe start WbioSrvc 2>$null | Out-Null } catch { }
-    try { & sc.exe start $overlaySvc 2>$null | Out-Null } catch { }
+    $null = Invoke-NativeCapture -FilePath 'net.exe' -Arguments @('start', 'WbioSrvc')
+    $null = Invoke-NativeCapture -FilePath 'sc.exe' -Arguments @('start', $overlaySvc)
     throw 'The GoodixFod driver service is marked for deletion; reboot Windows and rerun the installer.'
 }
 if ($svcState -eq 1) {
@@ -168,7 +190,12 @@ if ($svcState -eq 1) {
 Section 'Preparing Goodix TA, calibration and state'
 $taSrc = $null
 $persistSrc = $null
-foreach ($d in @((Join-Path $fpDir 'firmware'), (Join-Path $Root 'firmware'))) {
+foreach ($d in @(
+    (Join-Path $fpDir 'firmware'),
+    (Join-Path $Root 'firmware'),
+    (Join-Path $Root 'socrates_fw_extracted'),
+    (Join-Path (Split-Path -Parent $Root) 'socrates_fw_extracted')
+)) {
     if (-not $taSrc -and (Test-Path -LiteralPath (Join-Path $d 'gfsocrates.elf'))) {
         $taSrc = Join-Path $d 'gfsocrates.elf'
     }
@@ -248,8 +275,9 @@ if ($engineSame) {
 # 5) add the signed driver package, create ROOT\GOODIX_FOD, bind/update driver
 # ---------------------------------------------------------------------------
 Section 'Adding the GoodixFod driver package'
-$addOut = (& pnputil.exe /add-driver $inf /install 2>&1 | Out-String)
-$addRc = $LASTEXITCODE
+$addRes = Invoke-NativeCapture -FilePath 'pnputil.exe' -Arguments @('/add-driver', $inf, '/install')
+$addOut = $addRes.Output
+$addRc = $addRes.ExitCode
 if ($addOut.Trim()) { Write-Host (($addOut.Trim()) -replace "`r", '') }
 if ($addRc -eq 259) {
     # pnputil returns 259 (ERROR_NO_MORE_ITEMS) when no new package was added
@@ -303,11 +331,12 @@ public class GoodixFodDevice {
         if (-not ('GoodixFodDevice' -as [type])) { throw "Add-Type failed: $($_.Exception.Message)" }
     }
     try { [GoodixFodDevice]::Create($hwid) } catch { throw "Creating the device node failed: $($_.Exception.Message)" }
-    & pnputil.exe /scan-devices 2>$null | Out-Null
+    $null = Invoke-NativeCapture -FilePath 'pnputil.exe' -Arguments @('/scan-devices')
 }
 
 Section 'Binding the driver package to the device'
-$bindOut = (& pnputil.exe /add-driver $inf /install 2>&1 | Out-String)
+$bindRes = Invoke-NativeCapture -FilePath 'pnputil.exe' -Arguments @('/add-driver', $inf, '/install')
+$bindOut = $bindRes.Output
 if ($bindOut.Trim()) { Write-Host (($bindOut.Trim()) -replace "`r", '') -ForegroundColor DarkGray }
 
 $newDevSrc = @'
@@ -345,8 +374,12 @@ Start-Sleep -Milliseconds 800
 $dNow = Get-PnpDevice -Class Biometric -ErrorAction SilentlyContinue |
     Where-Object { $_.HardwareID -contains $hwid } | Select-Object -First 1
 if ($dNow) {
-    & pnputil.exe /scan-devices 2>$null | Out-Null
-    & pnputil.exe /restart-device $dNow.InstanceId 2>&1 | Out-Host
+    $null = Invoke-NativeCapture -FilePath 'pnputil.exe' -Arguments @('/scan-devices')
+    $rstRes = Invoke-NativeCapture -FilePath 'pnputil.exe' -Arguments @('/restart-device', $dNow.InstanceId)
+    if ($rstRes.Output.Trim()) { Write-Host (($rstRes.Output.Trim()) -replace "`r", '') }
+    if ($dNow.Status -eq 'Error' -or $dNow.Problem -eq 22) {
+        try { Enable-PnpDevice -InstanceId $dNow.InstanceId -Confirm:$false -ErrorAction SilentlyContinue } catch { }
+    }
 }
 
 Section 'Waiting for the device to start'
@@ -359,7 +392,8 @@ for ($i = 0; $i -lt 40; $i++) {
 }
 
 Section 'Starting Windows Biometric Service'
-& net.exe start WbioSrvc 2>&1 | Out-Host
+$wsRes = Invoke-NativeCapture -FilePath 'net.exe' -Arguments @('start', 'WbioSrvc')
+if ($wsRes.Output.Trim()) { Write-Host (($wsRes.Output.Trim()) -replace "`r", '') }
 Start-Sleep -Seconds 2
 
 # ---------------------------------------------------------------------------
@@ -379,13 +413,15 @@ try {
 }
 $overlayBin = '"' + $overlayDst + '" --service'
 $ovSvc0 = Get-Service -Name $overlaySvc -ErrorAction SilentlyContinue
-if ($ovSvc0) {
-    & sc.exe config $overlaySvc binPath= $overlayBin start= auto DisplayName= 'Goodix FOD illumination overlay' 2>&1 | Out-Host
-} else {
-    & sc.exe create $overlaySvc binPath= $overlayBin start= auto DisplayName= 'Goodix FOD illumination overlay' 2>&1 | Out-Host
+if (-not $ovSvc0) {
+    New-Service -Name $overlaySvc -BinaryPathName $overlayBin -DisplayName 'Goodix FOD illumination overlay' -StartupType Automatic | Out-Null
     Start-Sleep -Milliseconds 500
+} else {
+    Set-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Services\$overlaySvc" -Name ImagePath -Value $overlayBin -ErrorAction SilentlyContinue
+    Set-Service -Name $overlaySvc -StartupType Automatic -ErrorAction SilentlyContinue
 }
-& sc.exe start $overlaySvc 2>&1 | Out-Host
+$ovStart = Invoke-NativeCapture -FilePath 'sc.exe' -Arguments @('start', $overlaySvc)
+if ($ovStart.Output.Trim()) { Write-Host (($ovStart.Output.Trim()) -replace "`r", '') }
 Start-Sleep -Seconds 1
 $ovSvc = Get-Service -Name $overlaySvc -ErrorAction SilentlyContinue
 if ($ovSvc -and $ovSvc.Status -eq 'Running') {

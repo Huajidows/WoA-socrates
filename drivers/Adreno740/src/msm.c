@@ -4539,6 +4539,18 @@ NTSTATUS MsmEscape(struct topazgpu_escape *E, PVOID Owner)
         E->ret = 0;
         return STATUS_SUCCESS;
     }
+    if (E->nr == TOPAZGPU_NR_SOCRATES_FOD_HBM) {
+        struct topazgpu_socrates_fod_hbm *fh = (struct topazgpu_socrates_fod_hbm *)d;
+        if (fh->mode > SOCRATES_FOD_HBM_GLOBAL_0FFF) {
+            E->ret = -22; /* -EINVAL */
+        } else {
+            ULONG okPkts = 0u;
+            fh->applied = DispSetSocratesFodHbm(fh->mode, fh->timeout_ms, &okPkts);
+            fh->ok_packets = okPkts;
+            E->ret = (fh->mode == 0u || fh->applied == fh->mode) ? 0 : -5;
+        }
+        return STATUS_SUCCESS;
+    }
     if (!HwStart()) {
         E->ret = -19;
         return STATUS_SUCCESS;

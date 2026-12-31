@@ -116,6 +116,9 @@ static PDEVICE_OBJECT       g_fod_dev;
 static KSPIN_LOCK           g_fod_lock;
 static GOODIX_FOD_STATE   g_fod_state;
 static LONG                 g_fod_trigger;   /* set by TRIGGER, consumed by the capture worker */
+static volatile LONG        g_fod_down;      /* 1 while finger is on FOD target (TRIGGER..CANCEL) */
+static volatile LONG        g_sensor_needs_recover; /* set on D0 resume to re-vote ldob9 / check chip */
+static uint64_t             g_last_ldob9_ms; /* last timestamp ldob9 3.3V was actively voted */
 
 static void soc_fod_publish(uint32_t armed, uint32_t purpose, uint32_t feedback,
                             int32_t err, uint32_t rem, uint32_t fid) {
@@ -173,7 +176,10 @@ static NTSTATUS soc_fod_dispatch_ioctl(PIRP irp) {
               g_fod_state.feedback == GOODIX_FOD_FB_ARMED &&
               g_fod_trigger == 0 &&
               (tin.seq == 0U || tin.seq == g_fod_state.seq));
-        if (ok) g_fod_trigger = 1;
+        if (ok) {
+            g_fod_trigger = 1;
+            __atomic_store_n(&g_fod_down, 1, __ATOMIC_RELEASE);
+        }
         cur_seq = g_fod_state.seq;
         cur_fb = g_fod_state.feedback;
         KeReleaseSpinLock(&g_fod_lock, irql);
@@ -188,6 +194,7 @@ static NTSTATUS soc_fod_dispatch_ioctl(PIRP irp) {
         KIRQL irql = KeAcquireSpinLockRaiseToDpc(&g_fod_lock);
         LONG had = g_fod_trigger;
         g_fod_trigger = 0;
+        __atomic_store_n(&g_fod_down, 0, __ATOMIC_RELEASE);
         KeReleaseSpinLock(&g_fod_lock, irql);
         if (had) p_log("WBDI: FOD trigger cancelled on finger-up\r\n");
         return soc_complete_irp(irp, STATUS_SUCCESS, 0);
@@ -232,7 +239,7 @@ static void soc_session_leave(SOC_DEV_EXT *ext) {
 
 /* ---------------------------------------------------------------- sensors */
 
-static int soc_sensor_wake(void) {
+static int soc_sensor_wake_once(void) {
     uint8_t *pl = (uint8_t *)g.payload.va;
     if (!pl) return -1;
     memset(pl, 0, 32U);
@@ -240,7 +247,10 @@ static int soc_sensor_wake(void) {
     *(uint32_t *)(pl + 8) = 9U;
     int rc = p_send_struct(32U);
     uint32_t st = *(uint32_t *)(pl + 0x0c);
-    if (rc != 0 || st != 0U) return -1;
+    if (rc != 0 || st != 0U) {
+        p_log_kv("WBDI: sensor wake(9) FAIL rc/st=", rc, st);
+        return -1;
+    }
     uint32_t wk = *(uint32_t *)(pl + 0x1c);
     if (wk != 0U) {
         memset(pl, 0, 28U);
@@ -248,9 +258,71 @@ static int soc_sensor_wake(void) {
         *(uint32_t *)(pl + 8) = 13U;
         rc = p_send_struct(28U);
         st = *(uint32_t *)(pl + 0x0c);
-        if (rc != 0 || st != 0U) return -1;
+        if (rc != 0 || st != 0U) {
+            p_log_kv("WBDI: sensor wake(13) FAIL rc/st=", rc, st);
+            return -1;
+        }
     }
     return 0;
+}
+
+static void soc_sensor_hw_pulse(void) {
+    (void)p_enable_ldob9();
+    if (g.tlmm) {
+        sm8550_gpio_write(g.tlmm, P_GPIO_RESET, FALSE);
+        ws_sleep_ms(5);
+        sm8550_gpio_write(g.tlmm, P_GPIO_RESET, TRUE);
+        ws_sleep_ms(12);
+    }
+}
+
+static int soc_sensor_recover(BOOLEAN full_reinit) {
+    uint8_t *pl = (uint8_t *)g.payload.va;
+    if (!pl) return -1;
+    p_log_kv("WBDI: sensor recover start full=", full_reinit ? 1 : 0, 0);
+    soc_sensor_hw_pulse();
+    if (!full_reinit) {
+        int rc = p_cmd(1002U, 13U, 28U, 0U, FALSE, NULL, "WBDI: recover(1002,13) rc=");
+        uint32_t st = *(uint32_t *)(pl + 0x0c);
+        return (rc == 0 && st == 0U) ? 0 : -1;
+    }
+    (void)p_cmd(1002U, 9U, 32U, 0U, FALSE, NULL, "WBDI: recover(1002,9) rc=");
+    (void)p_cmd(1002U, 0U, 28U, 0U, FALSE, NULL, "WBDI: recover(1002,0) rc=");
+    (void)p_cmd(1002U, 1U, 44U, 0U, FALSE, NULL, "WBDI: recover(1002,1) rc=");
+    memset(pl, 0, 760U);
+    *(uint32_t *)(pl + 4) = 1002U;
+    *(uint32_t *)(pl + 8) = 2U;
+    int rc = p_send_struct(760U);
+    uint32_t st = *(uint32_t *)(pl + 0x0c);
+    p_log_kv("WBDI: recover(1002,2) rc/st=", rc, st);
+    if (rc == 0 && st == 0U) {
+        uint8_t cfg[464];
+        memcpy(cfg, pl + 0x20, sizeof(cfg));
+        *(uint32_t *)(cfg + 0x184) = 5U;
+        memset(pl, 0, 496U);
+        *(uint32_t *)(pl + 4) = 1002U;
+        *(uint32_t *)(pl + 8) = 6U;
+        memcpy(pl + 0x20, cfg, sizeof(cfg));
+        rc = p_send_struct(496U);
+        st = *(uint32_t *)(pl + 0x0c);
+        p_log_kv("WBDI: recover(1002,6) rc/st=", rc, st);
+    }
+    (void)p_cmd(1002U, 8U, 28U, 0U, FALSE, NULL, "WBDI: recover(1002,8) rc=");
+    (void)p_cmd(1002U, 13U, 28U, 0U, FALSE, NULL, "WBDI: recover(1002,13) rc=");
+    return (rc == 0 && st == 0U) ? 0 : -1;
+}
+
+static int soc_sensor_wake(void) {
+    uint64_t now = soc_now_ms();
+    if (__atomic_exchange_n(&g_sensor_needs_recover, 0, __ATOMIC_ACQ_REL) != 0 ||
+        g_last_ldob9_ms == 0ULL || (now - g_last_ldob9_ms) >= 3000ULL) {
+        if (p_enable_ldob9()) g_last_ldob9_ms = now;
+    }
+    if (soc_sensor_wake_once() == 0) return 0;
+    (void)soc_sensor_recover(FALSE);
+    if (soc_sensor_wake_once() == 0) return 0;
+    (void)soc_sensor_recover(TRUE);
+    return soc_sensor_wake_once();
 }
 
 static int soc_sensor_set_expo(void) {
@@ -261,10 +333,15 @@ static int soc_sensor_set_expo(void) {
     *(uint32_t *)(pl + 8) = 14U;
     *(uint8_t *)(pl + 0x10) = 0U;
     int rc = p_send_struct(28U);
-    return (rc == 0 && *(uint32_t *)(pl + 0x0c) == 0U) ? 0 : -1;
+    uint32_t st = *(uint32_t *)(pl + 0x0c);
+    if (rc != 0 || st != 0U) {
+        p_log_kv("WBDI: sensor setExpo FAIL rc/st=", rc, st);
+        return -1;
+    }
+    return 0;
 }
 
-static int soc_sensor_capture(uint32_t mode, uint32_t retry) {
+static int soc_sensor_capture_once(uint32_t mode, uint32_t retry) {
     uint8_t *pl = (uint8_t *)g.payload.va;
     if (!pl) return -1;
     memset(pl, 0, 40U);
@@ -273,7 +350,21 @@ static int soc_sensor_capture(uint32_t mode, uint32_t retry) {
     *(uint32_t *)(pl + 0x1c) = retry;
     *(uint32_t *)(pl + 0x20) = mode;
     int rc = p_send_struct(40U);
-    return (rc == 0 && *(uint32_t *)(pl + 0x0c) == 0U) ? 0 : -1;
+    uint32_t st = *(uint32_t *)(pl + 0x0c);
+    if (rc != 0 || st != 0U) {
+        p_log_kv("WBDI: sensor capture FAIL rc/st=", rc, ((uint64_t)mode << 32) | st);
+        return -1;
+    }
+    return 0;
+}
+
+static int soc_sensor_capture(uint32_t mode, uint32_t retry) {
+    if (soc_sensor_capture_once(mode, retry) == 0) return 0;
+    /* Hardware/SPI capture failed (e.g. post-standby rail drop or MCU wedge): recover and retry once. */
+    (void)soc_sensor_recover(TRUE);
+    if (soc_sensor_wake_once() != 0) return -1;
+    (void)soc_sensor_set_expo();
+    return soc_sensor_capture_once(mode, retry);
 }
 
 static void soc_sensor_sleep(void) {
@@ -519,8 +610,13 @@ static VOID soc_capture_worker(PVOID Context) {
             int wt = soc_fod_wait_trigger(ext, irp, purpose, deadline);
             if (wt != 1) { result = wt; break; }
             if (soc_sensor_wake() == 0) {
+                BOOLEAN accepted = FALSE;
+                BOOLEAN fatal = FALSE;
                 (void)soc_sensor_set_expo();
-                if (soc_sensor_capture(1U, 0U) == 0) {
+                for (uint32_t eretry = 0U; eretry < 2U; eretry++) {
+                    if (eretry > 0U && __atomic_load_n(&g_fod_down, __ATOMIC_ACQUIRE) == 0) break;
+                    if (soc_cancelled(ext, irp) || soc_now_ms() >= deadline) break;
+                    if (soc_sensor_capture(1U, eretry) != 0) break;
                     uint32_t ast = 0, rem = 0, fid = 0;
                     int arc = soc_algo_enroll(&ast, &rem, &fid);
                     last_st = ast; last_rem = rem;
@@ -529,20 +625,26 @@ static VOID soc_capture_worker(PVOID Context) {
                     if (ast == 0x490U) {
                         p_log("WBDI: enroll session asked for cancel (0x490); restarting\r\n");
                         (void)p_enroll_restart(ext->group);
+                        break;
                     } else if (arc == 0 && ast == 0U) {
                         result = 0;
                         result_fid = fid;
                         result_group = ext->group;
                         result_rem = rem;
                         p_log_kv("WBDI: enroll sample accepted fid/rem=", fid, rem);
+                        accepted = TRUE;
                         break;
                     } else if (ast == 1007U) {
                         p_log("WBDI: enroll failed: finger group full (1007)\r\n");
                         result = -4;
+                        fatal = TRUE;
+                        break;
+                    } else if (ast != 1011U && ast != 1013U && ast != 1014U && ast != 1137U) {
                         break;
                     }
                 }
                 soc_sensor_sleep();
+                if (accepted || fatal) break;
             }
             soc_fod_arm(purpose, (int32_t)last_st, last_rem);
         }
@@ -567,8 +669,12 @@ static VOID soc_capture_worker(PVOID Context) {
                 int wt = soc_fod_wait_trigger(ext, irp, purpose, deadline);
                 if (wt != 1) { result = wt; break; }
                 if (soc_sensor_wake() == 0) {
-                    if (retry == 0U) (void)soc_sensor_set_expo();
-                    if (soc_sensor_capture(2U, retry) == 0) {
+                    BOOLEAN done = FALSE;
+                    (void)soc_sensor_set_expo();
+                    for (uint32_t aretry = 0U; aretry < 2U; aretry++) {
+                        if (aretry > 0U && __atomic_load_n(&g_fod_down, __ATOMIC_ACQUIRE) == 0) break;
+                        if (soc_cancelled(ext, irp) || soc_now_ms() >= deadline) break;
+                        if (soc_sensor_capture(2U, retry) != 0) break;
                         uint32_t ast = 0, a1c = 0, a28 = 0, a30 = 0;
                         uint64_t a2c = 0;
                         int arc = soc_algo_auth(retry, &ast, &a1c, &a28, &a30, &a2c);
@@ -598,6 +704,7 @@ static VOID soc_capture_worker(PVOID Context) {
                             result_fid = a30;
                             result_group = (uint32_t)(a2c & 0xFFFFFFFFULL);
                             result_status = 0;
+                            done = TRUE;
                             break;
                         }
                         if (arc == 0 && (ast == 1008U || ast == 1004U)) {
@@ -610,6 +717,7 @@ static VOID soc_capture_worker(PVOID Context) {
                             result_fid = 0;
                             result_group = ext->group;
                             result_status = ast;
+                            done = TRUE;
                             break;
                         }
                         if (ast == 0x493U || ast == 0x494U) {
@@ -617,11 +725,14 @@ static VOID soc_capture_worker(PVOID Context) {
                             soc_auth_finish(ast, a30, retry);
                             result = -6;
                             result_status = ast;
+                            done = TRUE;
                             break;
                         }
                         retry++;
+                        if (ast != 1011U && ast != 1013U && ast != 1014U && ast != 1137U) break;
                     }
-                    soc_sensor_sleep();
+                    if (!done) soc_sensor_sleep();
+                    if (done) break;
                 }
                 if (retry >= 200U) { result = -2; break; }
                 soc_fod_arm(purpose, (int32_t)last_st, 0);
@@ -1023,7 +1134,7 @@ static NTSTATUS soc_dispatch_ioctl_inner(SOC_DEV_EXT *ext, PIRP irp) {
         p_log_kv("WBDI: COMMIT postEnroll rc=", prc,
                  ((uint64_t)*(uint32_t *)(pl + 0x0c) << 32) | *(uint32_t *)(pl + 0x0c));
         p_state_flush_all("after_save");
-        if (ext->finger_count == 0U) ext->finger_count = 1U;
+        ext->finger_count++;
         ext->enroll_active = FALSE;
         ext->enroll_complete = FALSE;
         ext->enroll_owner = NULL;
@@ -1169,6 +1280,12 @@ static NTSTATUS soc_dispatch_power(PDEVICE_OBJECT dev, PIRP irp) {
     if (dev == g_fod_dev) {
         PoStartNextPowerIrp(irp);
         return soc_complete_irp(irp, STATUS_SUCCESS, 0);
+    }
+    PIO_STACK_LOCATION sp = IoGetCurrentIrpStackLocation(irp);
+    if (sp->MinorFunction == 2U /* IRP_MN_SET_POWER */ &&
+        sp->Parameters.Power.Type == 1U /* DevicePowerState */ &&
+        sp->Parameters.Power.State == 1U /* PowerDeviceD0 */) {
+        __atomic_store_n(&g_sensor_needs_recover, 1, __ATOMIC_RELEASE);
     }
     SOC_DEV_EXT *ext = (SOC_DEV_EXT *)dev->DeviceExtension;
     PoStartNextPowerIrp(irp);

@@ -2416,6 +2416,9 @@ static BOOLEAN SocratesEnsureDsi0(VOID)
     return TRUE;
 }
 
+static volatile LONG            g_FodHbmMode = 0;
+static volatile LONGLONG        g_FodHbmDeadline100ns = 0;
+
 static BOOLEAN DispHwSetDbv(USHORT Dbv)
 {
     /* Redmi K60 Pro (socrates) xiaomi_42_02_0a OLED DCS 0x51 brightness:
@@ -2429,6 +2432,14 @@ static BOOLEAN DispHwSetDbv(USHORT Dbv)
 
     if (g_MdpVa == NULL || g_DispCcVa == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL ||
         !IsG116GateOpen(g_DispCcVa, FALSE)) {
+        return FALSE;
+    }
+    if (Dbv == 0u && InterlockedCompareExchange(&g_FodHbmMode, 0, 0) != 0) {
+        (VOID)DispSetSocratesFodHbm(SOCRATES_FOD_HBM_OFF, 0u, NULL);
+    } else if (Dbv > 0u && InterlockedCompareExchange(&g_FodHbmMode, 0, 0) != 0) {
+        /* Defer normal DBV writes while FOD LHBM/HBM is active; g_TargetDbv retains user level
+         * and will be restored atomically when FOD HBM exits. Return FALSE so DispBrightThread
+         * does not spin. */
         return FALSE;
     }
     if (Dbv > 0x0FFFu) {
@@ -2592,6 +2603,273 @@ BOOLEAN DispI2cHub2WriteReg(UCHAR Addr, UCHAR Reg, UCHAR Val)
     return DispI2cHub2Xfer(TRUE, Addr, Reg, &Val);
 }
 
+typedef struct _SOC_DCS_PKT {
+    UCHAR Dt;
+    UCHAR Len;
+    UCHAR Data[8];
+} SOC_DCS_PKT;
+
+/* Factory socrates.dts qcom,mdss_dsi_m11_42_02_0a_dsc_cmd:
+ * mi,mdss-dsi-local-hbm-normal-white-1000nit-command (32 packets).
+ * Hardware DDIC Local HBM circle at [596..844, 2758..3006] (center 720,2882, 248x248). */
+static const SOC_DCS_PKT g_SocratesLhbm1000On[] = {
+    { 0x39u, 6u, { 0xF0u, 0x55u, 0xAAu, 0x52u, 0x08u, 0x02u } },
+    { 0x15u, 2u, { 0xCCu, 0x00u } },
+    { 0x39u, 6u, { 0xF0u, 0x55u, 0xAAu, 0x52u, 0x08u, 0x07u } },
+    { 0x39u, 2u, { 0xC0u, 0xB1u } },
+    { 0x39u, 6u, { 0xF0u, 0x55u, 0xAAu, 0x52u, 0x08u, 0x00u } },
+    { 0x39u, 4u, { 0xDFu, 0x45u, 0x00u, 0x00u } },
+    { 0x39u, 2u, { 0x6Fu, 0x13u } },
+    { 0x39u, 5u, { 0xDFu, 0x02u, 0xD0u, 0x0Bu, 0x42u } },
+    { 0x39u, 2u, { 0x6Fu, 0x1Bu } },
+    { 0x39u, 5u, { 0xDFu, 0x02u, 0x54u, 0x0Au, 0xC6u } },
+    { 0x39u, 2u, { 0x6Fu, 0x1Fu } },
+    { 0x39u, 5u, { 0xDFu, 0x03u, 0x4Cu, 0x0Bu, 0xBEu } },
+    { 0x39u, 2u, { 0x6Fu, 0x2Bu } },
+    { 0x39u, 7u, { 0xDFu, 0x3Fu, 0xFFu, 0x3Fu, 0xFFu, 0x3Fu, 0xFFu } },
+    { 0x39u, 2u, { 0x6Fu, 0x32u } },
+    { 0x39u, 7u, { 0xDFu, 0x00u, 0x00u, 0x13u, 0x00u, 0x00u, 0x00u } },
+    { 0x39u, 2u, { 0x6Fu, 0x38u } },
+    { 0x39u, 3u, { 0xDFu, 0x00u, 0x40u } },
+    { 0x39u, 2u, { 0x6Fu, 0x88u } },
+    { 0x39u, 2u, { 0xDFu, 0x40u } },
+    { 0x39u, 2u, { 0x6Fu, 0x00u } },
+    { 0x39u, 6u, { 0x88u, 0x01u, 0x02u, 0xD0u, 0x0Bu, 0x44u } },
+    { 0x39u, 2u, { 0x53u, 0x20u } },
+    { 0x39u, 6u, { 0xF0u, 0x55u, 0xAAu, 0x52u, 0x08u, 0x00u } },
+    { 0x39u, 2u, { 0x6Fu, 0x4Cu } },
+    { 0x39u, 3u, { 0xDFu, 0x05u, 0x1Cu } },
+    { 0x39u, 6u, { 0xF0u, 0x55u, 0xAAu, 0x52u, 0x08u, 0x02u } },
+    { 0x39u, 7u, { 0xD0u, 0x0Bu, 0x06u, 0x09u, 0x97u, 0x0Bu, 0x69u } },
+    { 0x39u, 2u, { 0x6Fu, 0x01u } },
+    { 0x39u, 3u, { 0x87u, 0x0Du, 0xFFu } },
+    { 0x39u, 2u, { 0x87u, 0x21u } },
+    { 0x39u, 2u, { 0x85u, 0x00u } },
+};
+
+/* Factory Xiaomi M11_PANEL_PA (CSOT 42_02_0a) AA-area alpha LUT for DBV <= 327.
+ * Source: mi_disp_nvt_alpha_data.h (aa_alpha_M11_PANEL_PA[328]).
+ * For DBV > 327: 0xDF @ 6F=4C = DBV * 4, 0x87 @ 6F=01 = { 0x1F, 0xFF }.
+ * For DBV <= 327: 0xDF @ 6F=4C = 0x051C (327 * 4), 0x87 @ 6F=01 = { 0x10 | (alpha >> 8), alpha & 0xFF }. */
+static const USHORT g_SocratesLhbmAlpha[328] = {
+    0x000u, 0x112u, 0x116u, 0x113u, 0x115u, 0x132u, 0x1b2u, 0x25bu, 0x2f5u, 0x31fu,
+    0x346u, 0x36bu, 0x38eu, 0x3b0u, 0x3d1u, 0x3ebu, 0x409u, 0x426u, 0x442u, 0x462u,
+    0x47du, 0x491u, 0x4aau, 0x4c8u, 0x4dbu, 0x4edu, 0x4fau, 0x515u, 0x51cu, 0x537u,
+    0x542u, 0x55cu, 0x570u, 0x584u, 0x593u, 0x5a1u, 0x5c3u, 0x5c7u, 0x5e9u, 0x600u,
+    0x60du, 0x61fu, 0x63au, 0x64cu, 0x66cu, 0x678u, 0x68du, 0x69eu, 0x6b3u, 0x6c3u,
+    0x6ceu, 0x6deu, 0x6eeu, 0x6fdu, 0x70cu, 0x71bu, 0x72au, 0x739u, 0x748u, 0x756u,
+    0x765u, 0x773u, 0x781u, 0x78fu, 0x79du, 0x79bu, 0x7a9u, 0x7c6u, 0x7ccu, 0x7e1u,
+    0x7eeu, 0x7ebu, 0x7f8u, 0x815u, 0x822u, 0x81fu, 0x83cu, 0x848u, 0x83du, 0x851u,
+    0x86du, 0x879u, 0x886u, 0x882u, 0x88eu, 0x8aau, 0x8a5u, 0x8b9u, 0x8bdu, 0x8d8u,
+    0x8e4u, 0x8e7u, 0x903u, 0x906u, 0x911u, 0x925u, 0x928u, 0x93bu, 0x93eu, 0x949u,
+    0x954u, 0x966u, 0x969u, 0x974u, 0x97fu, 0x981u, 0x994u, 0x99eu, 0x9a9u, 0x9b3u,
+    0x9bdu, 0x9c8u, 0x9cau, 0x9dcu, 0x9e6u, 0x9f0u, 0x9fau, 0x9f4u, 0xa06u, 0xa18u,
+    0xa22u, 0xa24u, 0xa26u, 0xa2fu, 0xa39u, 0xa43u, 0xa44u, 0xa66u, 0xa67u, 0xa69u,
+    0xa82u, 0xa83u, 0xa85u, 0xa8eu, 0xaa7u, 0xaa1u, 0xaaau, 0xac3u, 0xab4u, 0xac5u,
+    0xadeu, 0xae7u, 0xae0u, 0xae9u, 0xafau, 0xafbu, 0xb14u, 0xb0du, 0xb15u, 0xb2eu,
+    0xb37u, 0xb38u, 0xb38u, 0xb51u, 0xb49u, 0xb62u, 0xb6bu, 0xb63u, 0xb6cu, 0xb84u,
+    0xb8cu, 0xb95u, 0xb9du, 0xb95u, 0xba6u, 0xbb6u, 0xbb6u, 0xbb7u, 0xbc7u, 0xbc7u,
+    0xbcfu, 0xbd7u, 0xbe7u, 0xbf7u, 0xbf7u, 0xc07u, 0xc07u, 0xc17u, 0xc1fu, 0xc27u,
+    0xc2fu, 0xc37u, 0xc3fu, 0xc47u, 0xc56u, 0xc5eu, 0xc5eu, 0xc66u, 0xc75u, 0xc7du,
+    0xc85u, 0xc8cu, 0xc94u, 0xc9bu, 0xca3u, 0xcabu, 0xcb2u, 0xcbau, 0xcc1u, 0xcc9u,
+    0xcd0u, 0xcd7u, 0xcdfu, 0xce6u, 0xceeu, 0xcf5u, 0xcfcu, 0xd04u, 0xd0bu, 0xd12u,
+    0xd19u, 0xd19u, 0xd20u, 0xd1fu, 0xd2eu, 0xd35u, 0xd3du, 0xd44u, 0xd4bu, 0xd52u,
+    0xd61u, 0xd60u, 0xd6fu, 0xd6eu, 0xd7du, 0xd7cu, 0xd83u, 0xd8au, 0xd99u, 0xd98u,
+    0xd97u, 0xda6u, 0xdacu, 0xdb3u, 0xdbau, 0xdc1u, 0xdc8u, 0xdc7u, 0xdcdu, 0xdd4u,
+    0xddbu, 0xde2u, 0xde8u, 0xdf7u, 0xdfeu, 0xe04u, 0xe0bu, 0xe0au, 0xe18u, 0xe1fu,
+    0xe25u, 0xe2cu, 0xe2bu, 0xe39u, 0xe40u, 0xe46u, 0xe45u, 0xe53u, 0xe5au, 0xe60u,
+    0xe67u, 0xe6du, 0xe63u, 0xe72u, 0xe78u, 0xe87u, 0xe85u, 0xe93u, 0xe92u, 0xe98u,
+    0xe9eu, 0xea5u, 0xeabu, 0xeb1u, 0xeb8u, 0xebeu, 0xec4u, 0xecau, 0xed8u, 0xed7u,
+    0xeddu, 0xee3u, 0xef1u, 0xeefu, 0xef6u, 0xefcu, 0xf02u, 0xf00u, 0xf0eu, 0xf0cu,
+    0xf1au, 0xf28u, 0xf26u, 0xf34u, 0xf3au, 0xf40u, 0xf4eu, 0xf4cu, 0xf52u, 0xf58u,
+    0xf5eu, 0xf64u, 0xf6au, 0xf70u, 0xf76u, 0xf7cu, 0xf82u, 0xf88u, 0xf8eu, 0xf94u,
+    0xf99u, 0xf9fu, 0xf9du, 0xfabu, 0xfa9u, 0xfb7u, 0xfbcu, 0xfc2u, 0xfc0u, 0xfceu,
+    0xfd3u, 0xfd9u, 0xfd7u, 0xfe5u, 0xfeau, 0xfe8u, 0xff6u, 0xfffu,
+};
+
+static const SOC_DCS_PKT g_SocratesHbm0fffOn[] = {
+    { 0x39u, 6u, { 0xF0u, 0x55u, 0xAAu, 0x52u, 0x08u, 0x02u } },
+    { 0x15u, 2u, { 0xCCu, 0x00u } },
+    { 0x39u, 3u, { 0x51u, 0x0Fu, 0xFFu } },
+};
+
+static const SOC_DCS_PKT g_SocratesLhbmOff[] = {
+    { 0x39u, 2u, { 0x86u, 0x00u } },
+    { 0x39u, 2u, { 0x87u, 0x20u } },
+};
+
+ULONG DispSetSocratesFodHbm(ULONG Mode, ULONG TimeoutMs, ULONG *OutOkPackets)
+{
+    static ULONG s_FodLog = 0u;
+    ULONG dsiCtrl, origDmaCtrl, idleWait = 0u;
+    ULONG okCnt = 0u, totalCnt = 0u;
+    LONG prevMode;
+    USHORT restoreDbv = 0u;
+    USHORT dfVal = 0x051Cu;
+    USHORT alphaVal = 0x1FFFu;
+
+    if (OutOkPackets != NULL) {
+        *OutOkPackets = 0u;
+    }
+    if (g_MdpVa == NULL || g_DispCcVa == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL ||
+        !g_DispStarted || !IsG116GateOpen(g_DispCcVa, FALSE)) {
+        if (Mode == SOCRATES_FOD_HBM_OFF) {
+            InterlockedExchange(&g_FodHbmMode, (LONG)SOCRATES_FOD_HBM_OFF);
+            g_FodHbmDeadline100ns = 0;
+        }
+        return (ULONG)InterlockedCompareExchange(&g_FodHbmMode, 0, 0);
+    }
+
+    if (TimeoutMs == 0u) TimeoutMs = 4000u;
+    if (TimeoutMs < 500u) TimeoutMs = 500u;
+    if (TimeoutMs > 6000u) TimeoutMs = 6000u;
+
+    if (g_BacklightLockInit) {
+        KeWaitForSingleObject(&g_BacklightLock, Executive, KernelMode, FALSE, NULL);
+    }
+
+    prevMode = InterlockedCompareExchange(&g_FodHbmMode, 0, 0);
+    {
+        LONG t = InterlockedCompareExchange(&g_TargetDbv, 0, 0);
+        if (t > 0 && t <= 0x0FFF) {
+            restoreDbv = (USHORT)t;
+        } else {
+            LONG pct = InterlockedCompareExchange(&g_BrightnessPct, 0, 0);
+            if (pct < 0) pct = 0;
+            if (pct > 100) pct = 100;
+            restoreDbv = g_PctToDbv[pct];
+        }
+        if (restoreDbv > 327u) {
+            USHORT clamped = (restoreDbv > 0x0FFFu) ? 0x0FFFu : restoreDbv;
+            dfVal = (USHORT)(clamped * 4u);
+            alphaVal = 0x1FFFu;
+        } else {
+            dfVal = 0x051Cu;
+            alphaVal = (USHORT)(0x1000u | (g_SocratesLhbmAlpha[restoreDbv] & 0x0FFFu));
+        }
+    }
+
+    if (SocratesEnsureDsi0()) {
+        dsiCtrl = MmioR32(g_Dsi0Va, 0x004u);
+        if ((dsiCtrl & 0x5u) == 0x5u) {
+            origDmaCtrl = MmioR32(g_Dsi0Va, 0x03Cu);
+            MmioW32(g_MdpVa, DPU_INTF1_OFFSET + 0x2B4u, 0u);
+            KeMemoryBarrier();
+            for (idleWait = 0u; idleWait < 600u; idleWait++) {
+                if ((MmioR32(g_Dsi0Va, 0x008u) & 0x7u) == 0u) break;
+                KeStallExecutionProcessor(50u);
+            }
+            if ((MmioR32(g_Dsi0Va, 0x008u) & 0x7u) != 0u) {
+                MmioW32(g_Dsi0Va, 0x004u, dsiCtrl & ~0x5u);
+                KeMemoryBarrier();
+                MmioW32(g_Dsi0Va, 0x118u, 1u);
+                KeMemoryBarrier();
+                KeStallExecutionProcessor(1000u);
+                MmioW32(g_Dsi0Va, 0x118u, 0u);
+                KeMemoryBarrier();
+                KeStallExecutionProcessor(1000u);
+                MmioW32(g_Dsi0Va, 0x004u, dsiCtrl);
+                KeMemoryBarrier();
+            }
+            MmioW32(g_Dsi0Va, 0x03Cu, origDmaCtrl | 0x14000000u);
+            KeMemoryBarrier();
+
+            if (Mode == SOCRATES_FOD_HBM_LHBM_1000) {
+                totalCnt = (ULONG)(sizeof(g_SocratesLhbm1000On) / sizeof(g_SocratesLhbm1000On[0]));
+                for (ULONG i = 0u; i < totalCnt; i++) {
+                    UCHAR dynBuf[8];
+                    const UCHAR *pData = g_SocratesLhbm1000On[i].Data;
+                    UCHAR len = g_SocratesLhbm1000On[i].Len;
+                    if (i == 25u) {
+                        /* Dynamic AA-area DF brightness register (0xDF @ 6F=4C) */
+                        dynBuf[0] = 0xDFu;
+                        dynBuf[1] = (UCHAR)((dfVal >> 8) & 0xFFu);
+                        dynBuf[2] = (UCHAR)(dfVal & 0xFFu);
+                        pData = dynBuf;
+                        len = 3u;
+                    } else if (i == 29u) {
+                        /* Dynamic AA-area alpha register (0x87 @ 6F=01) */
+                        dynBuf[0] = 0x87u;
+                        dynBuf[1] = (UCHAR)((alphaVal >> 8) & 0xFFu);
+                        dynBuf[2] = (UCHAR)(alphaVal & 0xFFu);
+                        pData = dynBuf;
+                        len = 3u;
+                    }
+                    if (SocratesDsiTxPacket(g_Dsi0Va, g_DsiDmaVa, g_DsiDmaPa,
+                                            g_SocratesLhbm1000On[i].Dt,
+                                            pData, len)) {
+                        okCnt++;
+                    }
+                }
+                if (okCnt == totalCnt) {
+                    InterlockedExchange(&g_FodHbmMode, (LONG)SOCRATES_FOD_HBM_LHBM_1000);
+                    g_FodHbmDeadline100ns = (LONGLONG)KeQueryInterruptTime() + (LONGLONG)TimeoutMs * 10000LL;
+                }
+            } else if (Mode == SOCRATES_FOD_HBM_GLOBAL_0FFF) {
+                totalCnt = (ULONG)(sizeof(g_SocratesHbm0fffOn) / sizeof(g_SocratesHbm0fffOn[0]));
+                for (ULONG i = 0u; i < totalCnt; i++) {
+                    if (SocratesDsiTxPacket(g_Dsi0Va, g_DsiDmaVa, g_DsiDmaPa,
+                                            g_SocratesHbm0fffOn[i].Dt,
+                                            g_SocratesHbm0fffOn[i].Data,
+                                            g_SocratesHbm0fffOn[i].Len)) {
+                        okCnt++;
+                    }
+                }
+                if (okCnt == totalCnt) {
+                    InterlockedExchange(&g_FodHbmMode, (LONG)SOCRATES_FOD_HBM_GLOBAL_0FFF);
+                    g_FodHbmDeadline100ns = (LONGLONG)KeQueryInterruptTime() + (LONGLONG)TimeoutMs * 10000LL;
+                }
+            } else {
+                /* Mode == SOCRATES_FOD_HBM_OFF: restore DBV then cleanly disable LHBM (factory order) */
+                UCHAR pPage2[6] = { 0xF0u, 0x55u, 0xAAu, 0x52u, 0x08u, 0x02u };
+                UCHAR pCcClr[2] = { 0xCCu, 0x00u };
+                UCHAR pDbv[3]   = { 0x51u, (UCHAR)((restoreDbv >> 8) & 0x0Fu), (UCHAR)(restoreDbv & 0xFFu) };
+                totalCnt += 3u;
+                if (SocratesDsiTxPacket(g_Dsi0Va, g_DsiDmaVa, g_DsiDmaPa, 0x39u, pPage2, 6u)) okCnt++;
+                if (SocratesDsiTxPacket(g_Dsi0Va, g_DsiDmaVa, g_DsiDmaPa, 0x15u, pCcClr, 2u)) okCnt++;
+                if (SocratesDsiTxPacket(g_Dsi0Va, g_DsiDmaVa, g_DsiDmaPa, 0x39u, pDbv, 3u)) {
+                    okCnt++;
+                    InterlockedExchange(&g_AppliedDbv, (LONG)restoreDbv);
+                }
+                if (prevMode == (LONG)SOCRATES_FOD_HBM_LHBM_1000 || prevMode == 0) {
+                    ULONG nOff = (ULONG)(sizeof(g_SocratesLhbmOff) / sizeof(g_SocratesLhbmOff[0]));
+                    totalCnt += nOff;
+                    for (ULONG i = 0u; i < nOff; i++) {
+                        if (SocratesDsiTxPacket(g_Dsi0Va, g_DsiDmaVa, g_DsiDmaPa,
+                                                g_SocratesLhbmOff[i].Dt,
+                                                g_SocratesLhbmOff[i].Data,
+                                                g_SocratesLhbmOff[i].Len)) {
+                            okCnt++;
+                        }
+                    }
+                }
+                InterlockedExchange(&g_FodHbmMode, (LONG)SOCRATES_FOD_HBM_OFF);
+                g_FodHbmDeadline100ns = 0;
+            }
+
+            MmioW32(g_Dsi0Va, 0x03Cu, origDmaCtrl);
+            MmioW32(g_MdpVa, DPU_INTF1_OFFSET + 0x2B4u, 0x80000001u);
+            KeMemoryBarrier();
+        }
+    }
+
+    if (g_BacklightLockInit) {
+        KeReleaseMutex(&g_BacklightLock, FALSE);
+    }
+
+    if (InterlockedCompareExchange(&g_FodHbmMode, 0, 0) != 0 && g_BrightThread != NULL) {
+        KeSetEvent(&g_BrightKick, IO_NO_INCREMENT, FALSE);
+    }
+    if (OutOkPackets != NULL) {
+        *OutOkPackets = okCnt;
+    }
+    if (++s_FodLog <= 256u || okCnt != totalCnt) {
+        LogPrint("disp: socrates FOD HBM %ld->%u ok=%u/%u idle=%u dbv=0x%03x df=0x%04x alpha=0x%04x\n",
+                 prevMode, Mode, okCnt, totalCnt, idleWait, (ULONG)restoreDbv, (ULONG)dfVal, (ULONG)alphaVal);
+    }
+    return (ULONG)InterlockedCompareExchange(&g_FodHbmMode, 0, 0);
+}
+
 static KSTART_ROUTINE DispBrightThread;
 static VOID DispBrightThread(PVOID Ctx)
 {
@@ -2600,9 +2878,22 @@ static VOID DispBrightThread(PVOID Ctx)
 
     UNREFERENCED_PARAMETER(Ctx);
     for (;;) {
-        st = KeWaitForMultipleObjects(2, objs, WaitAny, Executive, KernelMode, FALSE, NULL, NULL);
+        LARGE_INTEGER wd;
+        PLARGE_INTEGER pTimeout = NULL;
+        if (InterlockedCompareExchange(&g_FodHbmMode, 0, 0) != 0) {
+            wd.QuadPart = -5000000LL; /* 500 ms watchdog tick while FOD HBM active */
+            pTimeout = &wd;
+        }
+        st = KeWaitForMultipleObjects(2, objs, WaitAny, Executive, KernelMode, FALSE, pTimeout, NULL);
         if (st == STATUS_WAIT_1) {
             break;
+        }
+        if (InterlockedCompareExchange(&g_FodHbmMode, 0, 0) != 0) {
+            LONGLONG dl = g_FodHbmDeadline100ns;
+            if (dl > 0 && (LONGLONG)KeQueryInterruptTime() >= dl) {
+                LogPrint("disp: socrates FOD HBM watchdog auto-off\n");
+                (VOID)DispSetSocratesFodHbm(SOCRATES_FOD_HBM_OFF, 0u, NULL);
+            }
         }
         for (;;) {
             LONG target = InterlockedCompareExchange(&g_TargetDbv, 0, 0);

@@ -524,6 +524,216 @@ static void stop_ui(HANDLE *ui_proc, BOOL terminate) {
     }
 }
 
+
+/* ---------------------------------------- Adreno740 Hardware FOD LHBM / HBM */
+
+#define TOPAZGPU_ESC_MAGIC           0x55504754u
+#define TOPAZGPU_NR_VERSION          0x1000u
+#define TOPAZGPU_NR_SOCRATES_FOD_HBM 0x10f0u
+#define SOCRATES_FOD_HBM_OFF         0u
+#define SOCRATES_FOD_HBM_LHBM_1000   1u
+#define SOCRATES_FOD_HBM_GLOBAL_0FFF 2u
+
+typedef uint32_t GF_D3DKMT_HANDLE;
+typedef struct {
+    GF_D3DKMT_HANDLE hAdapter;
+    LUID AdapterLuid;
+    uint32_t NumOfSources;
+    int32_t bPresentMoveRegionsPreferred;
+} GF_D3DKMT_ADAPTERINFO;
+typedef struct {
+    uint32_t NumAdapters;
+    GF_D3DKMT_ADAPTERINFO *pAdapters;
+} GF_D3DKMT_ENUMADAPTERS2;
+typedef struct {
+    GF_D3DKMT_HANDLE hAdapter;
+    uint32_t Type;
+    void *pPrivateDriverData;
+    uint32_t PrivateDriverDataSize;
+} GF_D3DKMT_QUERYADAPTERINFO;
+typedef struct {
+    GF_D3DKMT_HANDLE hAdapter;
+} GF_D3DKMT_CLOSEADAPTER;
+typedef struct {
+    GF_D3DKMT_HANDLE hAdapter;
+    GF_D3DKMT_HANDLE hDevice;
+    uint32_t Type;
+    uint32_t Flags;
+    void *pPrivateDriverData;
+    uint32_t PrivateDriverDataSize;
+    GF_D3DKMT_HANDLE hContext;
+} GF_D3DKMT_ESCAPE;
+
+typedef int32_t (WINAPI *PFN_GF_ENUMADAPTERS2)(GF_D3DKMT_ENUMADAPTERS2 *);
+typedef int32_t (WINAPI *PFN_GF_QUERYADAPTERINFO)(const GF_D3DKMT_QUERYADAPTERINFO *);
+typedef int32_t (WINAPI *PFN_GF_ESCAPE)(const GF_D3DKMT_ESCAPE *);
+typedef int32_t (WINAPI *PFN_GF_CLOSEADAPTER)(const GF_D3DKMT_CLOSEADAPTER *);
+
+typedef struct {
+    int32_t major, minor, patch;
+    char name[16];
+} GF_TOPAZ_VERSION;
+
+typedef struct {
+    uint32_t mode;
+    uint32_t timeout_ms;
+    uint32_t applied;
+    uint32_t ok_packets;
+} GF_TOPAZ_FOD_HBM;
+
+typedef struct {
+    uint32_t magic;
+    uint32_t nr;
+    uint32_t size;
+    int32_t  ret;
+    uint8_t  data[1024];
+} GF_TOPAZ_ESCAPE;
+
+static PFN_GF_ENUMADAPTERS2    g_pEnumAdapters2 = NULL;
+static PFN_GF_QUERYADAPTERINFO g_pQueryAdapterInfo = NULL;
+static PFN_GF_ESCAPE           g_pEscape = NULL;
+static PFN_GF_CLOSEADAPTER     g_pCloseAdapter = NULL;
+static GF_D3DKMT_HANDLE        g_adreno_adapter = 0;
+static BOOL                    g_adreno_probed = FALSE;
+static BOOL                    g_adreno_hbm_supported = FALSE;
+static BOOL                    g_adreno_hbm_active = FALSE;
+static uint32_t                g_hbm_pref_mode = SOCRATES_FOD_HBM_LHBM_1000;
+
+static uint32_t query_hbm_pref_mode(void) {
+    HKEY hk = NULL;
+    DWORD val = SOCRATES_FOD_HBM_LHBM_1000, ty = 0, cb = sizeof(val);
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+                      L"SYSTEM\\CurrentControlSet\\Services\\GoodixFodOverlay\\Parameters",
+                      0, KEY_READ, &hk) == ERROR_SUCCESS) {
+        if (RegQueryValueExW(hk, L"HbmMode", NULL, &ty, (BYTE *)&val, &cb) == ERROR_SUCCESS &&
+            ty == REG_DWORD && val <= SOCRATES_FOD_HBM_GLOBAL_0FFF) {
+            RegCloseKey(hk);
+            return (uint32_t)val;
+        }
+        RegCloseKey(hk);
+    }
+    return SOCRATES_FOD_HBM_LHBM_1000;
+}
+
+static void adreno_hbm_init(void) {
+    HMODULE gdi;
+    GF_D3DKMT_ADAPTERINFO infos[16];
+    GF_D3DKMT_ENUMADAPTERS2 ea;
+    uint32_t i;
+    if (g_adreno_probed) return;
+    g_adreno_probed = TRUE;
+    g_hbm_pref_mode = query_hbm_pref_mode();
+    if (g_hbm_pref_mode == SOCRATES_FOD_HBM_OFF) {
+        log_line("Adreno FOD HBM disabled by registry HbmMode=0; using LCD fallback");
+        return;
+    }
+    gdi = GetModuleHandleW(L"gdi32.dll");
+    if (!gdi) gdi = LoadLibraryW(L"gdi32.dll");
+    if (!gdi) return;
+    g_pEnumAdapters2 = (PFN_GF_ENUMADAPTERS2)(void *)GetProcAddress(gdi, "D3DKMTEnumAdapters2");
+    g_pQueryAdapterInfo = (PFN_GF_QUERYADAPTERINFO)(void *)GetProcAddress(gdi, "D3DKMTQueryAdapterInfo");
+    g_pEscape = (PFN_GF_ESCAPE)(void *)GetProcAddress(gdi, "D3DKMTEscape");
+    g_pCloseAdapter = (PFN_GF_CLOSEADAPTER)(void *)GetProcAddress(gdi, "D3DKMTCloseAdapter");
+    if (!g_pEnumAdapters2 || !g_pQueryAdapterInfo || !g_pEscape || !g_pCloseAdapter) return;
+
+    memset(infos, 0, sizeof(infos));
+    ea.NumAdapters = 16;
+    ea.pAdapters = infos;
+    if (g_pEnumAdapters2(&ea) < 0 || ea.NumAdapters == 0) return;
+    for (i = 0; i < ea.NumAdapters; i++) {
+        uint32_t atype = 0;
+        GF_D3DKMT_QUERYADAPTERINFO qi;
+        GF_TOPAZ_ESCAPE esc;
+        GF_D3DKMT_ESCAPE de;
+        qi.hAdapter = infos[i].hAdapter;
+        qi.Type = 15u; /* KMTQAITYPE_ADAPTERTYPE */
+        qi.pPrivateDriverData = &atype;
+        qi.PrivateDriverDataSize = sizeof(atype);
+        if (g_pQueryAdapterInfo(&qi) >= 0 && (atype & 1u) != 0u) {
+            memset(&esc, 0, sizeof(esc));
+            esc.magic = TOPAZGPU_ESC_MAGIC;
+            esc.nr = TOPAZGPU_NR_VERSION;
+            esc.size = sizeof(GF_TOPAZ_VERSION);
+            memset(&de, 0, sizeof(de));
+            de.hAdapter = infos[i].hAdapter;
+            de.pPrivateDriverData = &esc;
+            de.PrivateDriverDataSize = sizeof(esc);
+            if (g_pEscape(&de) >= 0 && esc.ret == 0) {
+                GF_TOPAZ_VERSION *v = (GF_TOPAZ_VERSION *)esc.data;
+                if (v->name[0] == 'm' && v->name[1] == 's' && v->name[2] == 'm' && !g_adreno_adapter) {
+                    /* Probe 0x10F0 with mode=0 (no-op OFF) to check KMD support */
+                    GF_TOPAZ_FOD_HBM *fh;
+                    memset(&esc, 0, sizeof(esc));
+                    esc.magic = TOPAZGPU_ESC_MAGIC;
+                    esc.nr = TOPAZGPU_NR_SOCRATES_FOD_HBM;
+                    esc.size = sizeof(GF_TOPAZ_FOD_HBM);
+                    fh = (GF_TOPAZ_FOD_HBM *)esc.data;
+                    fh->mode = SOCRATES_FOD_HBM_OFF;
+                    if (g_pEscape(&de) >= 0 && esc.ret == 0) {
+                        g_adreno_adapter = infos[i].hAdapter;
+                        g_adreno_hbm_supported = TRUE;
+                        log_kv2("Adreno FOD HBM ready: pref/okPkts=", g_hbm_pref_mode, fh->ok_packets);
+                        continue;
+                    }
+                }
+            }
+        }
+        {
+            GF_D3DKMT_CLOSEADAPTER ca;
+            ca.hAdapter = infos[i].hAdapter;
+            g_pCloseAdapter(&ca);
+        }
+    }
+    if (!g_adreno_hbm_supported) {
+        log_line("Adreno FOD HBM escape not available; falling back to \\\\.\\LCD boost");
+    }
+}
+
+static void adreno_hbm_reset_adapter(void) {
+    if (g_adreno_adapter && g_pCloseAdapter) {
+        GF_D3DKMT_CLOSEADAPTER ca;
+        ca.hAdapter = g_adreno_adapter;
+        g_pCloseAdapter(&ca);
+    }
+    g_adreno_adapter = 0;
+    g_adreno_probed = FALSE;
+    g_adreno_hbm_supported = FALSE;
+}
+
+static BOOL adreno_hbm_set(uint32_t mode, uint32_t timeout_ms) {
+    for (int attempt = 0; attempt < 2; attempt++) {
+        GF_TOPAZ_ESCAPE esc;
+        GF_D3DKMT_ESCAPE de;
+        GF_TOPAZ_FOD_HBM *fh;
+        int32_t nt;
+        adreno_hbm_init();
+        if (!g_adreno_hbm_supported || !g_adreno_adapter || !g_pEscape) return FALSE;
+        if (mode == SOCRATES_FOD_HBM_OFF && !g_adreno_hbm_active) return TRUE;
+        memset(&esc, 0, sizeof(esc));
+        esc.magic = TOPAZGPU_ESC_MAGIC;
+        esc.nr = TOPAZGPU_NR_SOCRATES_FOD_HBM;
+        esc.size = sizeof(GF_TOPAZ_FOD_HBM);
+        fh = (GF_TOPAZ_FOD_HBM *)esc.data;
+        fh->mode = mode;
+        fh->timeout_ms = timeout_ms;
+        memset(&de, 0, sizeof(de));
+        de.hAdapter = g_adreno_adapter;
+        de.pPrivateDriverData = &esc;
+        de.PrivateDriverDataSize = sizeof(esc);
+        nt = g_pEscape(&de);
+        if (nt >= 0 && esc.ret == 0) {
+            g_adreno_hbm_active = (fh->applied != 0u);
+            return TRUE;
+        }
+        if (nt < 0 && attempt == 0) {
+            adreno_hbm_reset_adapter();
+            continue;
+        }
+        return FALSE;
+    }
+    return FALSE;
+}
+
 /* ----------------------------------------------------- LCD brightness boost */
 
 static BOOL g_bright_boosted = FALSE;
@@ -546,6 +756,8 @@ static void brightness_boost(void) {
     HANDLE h;
     DWORD bytes = 0;
     DISPLAY_BRIGHTNESS cur, setv;
+    adreno_hbm_init();
+    if (g_adreno_hbm_supported) return; /* Hardware LHBM/HBM activates only on finger-down */
     if (g_bright_boosted) return;
     if (GetTickCount64() < g_bright_retry_at) return;
     h = CreateFileW(L"\\\\.\\LCD", GENERIC_READ | GENERIC_WRITE,
@@ -581,6 +793,7 @@ static void brightness_restore(void) {
     HANDLE h;
     DWORD bytes = 0;
     DISPLAY_BRIGHTNESS setv;
+    (void)adreno_hbm_set(SOCRATES_FOD_HBM_OFF, 0u);
     if (!g_bright_boosted) return;
     g_bright_boosted = FALSE;
     h = CreateFileW(L"\\\\.\\LCD", GENERIC_READ | GENERIC_WRITE,
@@ -766,8 +979,13 @@ static FodPlacement compute_placement(DWORD pelsW, DWORD pelsH, DWORD orientatio
     scalePct = (int)((uint64_t)minDim * 100ULL / kPanelNativeW);
     if (scalePct < 25) scalePct = 25;
     if (scalePct > 300) scalePct = 300;
-    p.idleR = (int)((kFodBaseIdleR * (uint32_t)scalePct + 50U) / 100U);
-    p.illumR = (int)((kFodBaseIllumR * (uint32_t)scalePct + 50U) / 100U);
+    adreno_hbm_init();
+    {
+        uint32_t idleBase  = (g_adreno_hbm_supported && g_hbm_pref_mode == SOCRATES_FOD_HBM_LHBM_1000) ? 110U : kFodBaseIdleR;
+        uint32_t illumBase = (g_adreno_hbm_supported && g_hbm_pref_mode == SOCRATES_FOD_HBM_LHBM_1000) ? 124U : kFodBaseIllumR;
+        p.idleR = (int)((idleBase * (uint32_t)scalePct + 50U) / 100U);
+        p.illumR = (int)((illumBase * (uint32_t)scalePct + 50U) / 100U);
+    }
     p.hitR = (int)((kFodBaseHitR * (uint32_t)scalePct + 50U) / 100U);
     p.winSize = round_even_min((int)((kFodBaseWin * (uint32_t)scalePct + 50U) / 100U), 96);
     p.centerX = cx;
@@ -899,6 +1117,7 @@ static void show_ui(UiCtx *ctx, BOOL show) {
         ctx->trigger_sent = FALSE;
         ctx->pointer_active = FALSE;
         ctx->pointer_id = 0;
+        (void)adreno_hbm_set(SOCRATES_FOD_HBM_OFF, 0u);
         ShowWindow(ctx->hwnd, SW_HIDE);
         log_line("UI hidden");
     }
@@ -948,7 +1167,12 @@ static void finger_down_ui(UiCtx *ctx) {
         ctx->trigger_sent = FALSE;
         ctx->finger_down_tick = GetTickCount64();
         render_ui(ctx);
-        log_line("UI finger down -> white illumination");
+        if (g_adreno_hbm_supported) {
+            BOOL hok = adreno_hbm_set(g_hbm_pref_mode, 4000u);
+            log_kv2("UI finger down -> Adreno FOD HBM mode/ok=", g_hbm_pref_mode, hok ? 1u : 0u);
+        } else {
+            log_line("UI finger down -> white illumination");
+        }
     }
 }
 
@@ -959,6 +1183,7 @@ static void finger_up_ui(UiCtx *ctx) {
             fod_cancel_trigger(ctx);
             ctx->trigger_sent = FALSE;
         }
+        (void)adreno_hbm_set(SOCRATES_FOD_HBM_OFF, 0u);
         render_ui(ctx);
         log_line("UI finger up");
     }
@@ -1042,7 +1267,7 @@ static LRESULT CALLBACK ui_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (ctx->visible && ctx->finger_down && !ctx->trigger_sent &&
                 ctx->have_state && ctx->state.armed != 0 &&
                 ctx->state.feedback == GOODIX_FOD_FB_ARMED &&
-                now - ctx->finger_down_tick >= 60ULL) {
+                now - ctx->finger_down_tick >= 70ULL) {
                 GOODIX_FOD_TRIGGER_IN tin;
                 DWORD tbytes = 0;
                 BOOL tok;

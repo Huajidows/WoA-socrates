@@ -243,6 +243,11 @@ build. The release binaries still have to be signed with the repository certific
 * The FOD overlay is a topmost layered window that covers only the FOD area while
   Windows Hello is armed. The zero-swipe lock screen works on the tested device.
 
+- **v0.4.2.2 + `Adreno740 v2.19.26.5` (Hardware 1000-nit LHBM & Standby Recovery)**:
+  - `GoodixFodOverlay.exe` automatically probes `Adreno740` WDDM escape `TOPAZGPU_NR_SOCRATES_FOD_HBM (0x10F0)` and activates the factory CSOT `42_02_0a` 1000-nit hardware Local HBM (LHBM) circle (`[596..844, 2758..3006]`) on finger-down with Xiaomi's `M11_PANEL_PA` dynamic `0xDF` / `0x87` AA-area brightness calibration (no background over-dimming across all brightness levels, 4 s hardware watchdog, automatic adapter re-probe after GPU reset/update, graceful fallback to `\\.\LCD` boost if older GPU KMD is installed or `HbmMode=0` is set in `HKLM\...\Services\GoodixFodOverlay\Parameters`).
+  - `GoodixFod.sys` calls `soc_sensor_sleep()` on accepted enroll samples, performs bounded 2-frame in-press retries on `1011/1013/1014/1137`, resets `g_rpmb_inited` during session cleanup (fixing `0x423 GF_ERROR_UNTRUSTED_ENROLL` after in-place PnP restarts), refreshes `ldob9` (3.3 V) after idle/Modern Standby wake, and runs 2-tier automatic sensor recovery (`ldob9` + GPIO RESET + `{1002,13}`, escalating to full `{1002,2/6}` re-init) if wake or capture fails.
+  - `tools/Extract-SocratesFirmware.py` (step `[7/7]`) now automatically merges `gfsocrates.mdt + .b00..b08` into `gfsocrates.elf` and extracts `goodix_persist/` from the user's own phone.
+
 ## Licensing
 
 The combined GoodixFod stack is distributed under the **GNU Affero General Public

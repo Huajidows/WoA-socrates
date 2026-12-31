@@ -34,6 +34,18 @@
 #define TOPAZGPU_NR_WAIT_SCANOUT_IDLE_V2    0x1007
 #define TOPAZGPU_NR_PANEL_SCALING           0x1008
 #define TOPAZGPU_NR_DPU_UBWC_INFO           0x1009
+#define TOPAZGPU_NR_SOCRATES_FOD_HBM        0x10f0
+
+#define SOCRATES_FOD_HBM_OFF                0u
+#define SOCRATES_FOD_HBM_LHBM_1000          1u
+#define SOCRATES_FOD_HBM_GLOBAL_0FFF        2u
+
+struct topazgpu_socrates_fod_hbm {
+    unsigned int mode;       /* IN: 0=OFF, 1=LHBM_1000, 2=GLOBAL_0FFF */
+    unsigned int timeout_ms; /* IN: auto-off watchdog (500..6000 ms, 0->4000) */
+    unsigned int applied;    /* OUT: active mode after call */
+    unsigned int ok_packets; /* OUT: DSI packets succeeded */
+};
 
 struct topazgpu_dpu_ubwc_info {
     unsigned int ready;            /* 1 if MDSS UBWC 4.0 verified + Stage-1 SMMU active + no lockout */

@@ -1227,7 +1227,7 @@ static int p_invoke(uint32_t cxt, uint32_t op,
 static BOOLEAN p_rpmb_listener_register(void) {
     uint32_t qres = 0;
     if (!g.client_env) return FALSE;
-    if (!g_rpmb_inited) (void)p_rpmb_init_device();
+    if (!g_rpmb_inited || !g_rpmb_handle) (void)p_rpmb_init_device();
     if (!g_rpmb_cbo) {
         const uint32_t uid = QTEE_UID_REG_LISTENER_CBO;
         const struct qtee_buf_desc ib = { &uid, NULL, sizeof(uid) };
@@ -1740,6 +1740,7 @@ static void p_cleanup(void) {
     p_store_cleanup();
     if (g.tlmm) { MmUnmapIoSpace((PVOID)g.tlmm, SM8550_SZ_TLMM); g.tlmm = NULL; }
     if (g_rpmb_handle) { ZwClose(g_rpmb_handle); g_rpmb_handle = NULL; }
+    g_rpmb_inited = FALSE;
     if (g_km_shared) { ExFreePoolWithTag(g_km_shared, P_TAG); g_km_shared = NULL; }
     if (g_km_rsp) { ExFreePoolWithTag(g_km_rsp, P_TAG); g_km_rsp = NULL; }
     if (g_rpmb_scratch) { ExFreePoolWithTag(g_rpmb_scratch, P_TAG); g_rpmb_scratch = NULL; }
